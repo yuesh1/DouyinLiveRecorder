@@ -4,15 +4,19 @@
 Author: Hmily
 Github:https://github.com/ihmily
 Date: 2023-07-15 23:15:00
-Update: 2023-08-05 23:37:00
+Update: 2023-08-07 06:41:09
 Copyright (c) 2023 by Hmily, All Rights Reserved.
 Function: Get live stream data.
 """
+import hashlib
+import time
 import urllib
 import urllib.parse
 import requests
 import re
 import json
+# pip install PyExecJS
+import execjs
 
 
 # 直接选择从网页HTML中获取直播间数据
@@ -93,15 +97,98 @@ def get_huya_stream_data(url):
     json_data = json.loads(json_str + '}')
     return json_data
 
+def md5(data):
+    return hashlib.md5(data.encode('utf-8')).hexdigest()
+
+def get_token_js(rid,did,cdn='ws-h5', rate="0"):
+    """
+    通过PC网页端的接口获取完整直播源。
+    :param cdn: 主线路ws-h5、备用线路tct-h5
+    :param rate: 1流畅；2高清；3超清；4蓝光4M；0蓝光8M或10M
+    """
+    response = urllib.request.urlopen(f'https://www.douyu.com/{rid}', timeout=10)
+    html_str = response.read().decode('utf-8')
+    result = re.search(r'(vdwdae325w_64we[\s\S]*function ub98484234[\s\S]*?)function', html_str).group(1)
+    func_ub9 = re.sub(r'eval.*?;}', 'strc;}', result)
+    js = execjs.compile(func_ub9)
+    res = js.call('ub98484234')
+
+    t10 = str(int(time.time()))
+    v = re.search(r'v=(\d+)', res).group(1)
+    rb = md5(rid + did + t10 + v)
+
+    func_sign = re.sub(r'return rt;}\);?', 'return rt;}', res)
+    func_sign = func_sign.replace('(function (', 'function sign(')
+    func_sign = func_sign.replace('CryptoJS.MD5(cb).toString()', '"' + rb + '"')
+
+    js = execjs.compile(func_sign)
+    params = js.call('sign',  rid,  did,  t10)
+    # print(params)
+    params_list=re.findall('=(.*?)(?=&|$)',params)
+    return params_list
+
+
+def get_douyu_info_data(url):
+
+    match_rid = re.search('rid=(.*?)&', url)
+    if match_rid:
+        rid = match_rid.group(1)
+    else:
+        rid = re.search('douyu.com/(.*?)\?dyshid', url).group(1)
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0',
+    }
+    url=f'https://m.douyu.com/{rid}'
+    request = urllib.request.Request(url, headers=headers)
+    response = urllib.request.urlopen(request, timeout=10)
+    html_str = response.read().decode('utf-8')
+    json_str = re.search('ssr_pageContext" type="application\/json">(.*?)<\/script>', html_str).group(1)
+    # print(json_str)
+    json_data=json.loads(json_str)
+    return json_data
+
+def get_douyu_stream_data(rid,rate='-1'):
+
+    did = '10000000000000000000000000003306'
+    params_list=get_token_js(rid, did, cdn='ws-h5', rate=rate)
+
+
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Linux; Android 11; SAMSUNG SM-G973U) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/14.2 Chrome/87.0.4280.141 Mobile Safari/537.36',
+        'Referer': 'https://m.douyu.com/3125893?rid=3125893&dyshid=0-96003918aa5365bc6dcb4933000316p1&dyshci=181',
+    }
+    data = {
+        'v': params_list[0],
+        'did': params_list[1],
+        'tt': params_list[2],
+        'sign': params_list[3],  # 10分钟过期
+        'ver': '22011191',
+        'rid': rid,
+        'rate': rate,  # 0蓝光、3超清、2高清、-1默认
+    }
+    # 将数据转换为 URL 编码的字节格式
+    data = urllib.parse.urlencode(data).encode('utf-8')
+    app_api='https://m.douyu.com/hgapi/livenc/room/getStreamUrl'
+    request = urllib.request.Request(app_api, data=data, headers=headers)
+    response = urllib.request.urlopen(request, timeout=10)
+    json_str = response.read().decode('utf-8')
+    json_data = json.loads(json_str)
+    return json_data
+
 
 if __name__ == '__main__':
     # 抖音直播间页面的cookie
     Cookie = ''
-    url = "https://live.douyin.com/745964462470"  # 抖音直播
-    # url = "https://www.tiktok.com/@pearlgaga88/live"  # Tiktok 直播
+    # url = "https://live.douyin.com/745964462470"  # 抖音直播
+    # url = "https://www.tiktok.com/@pearlgaga88/live"  # Tiktok直播
     # url = "https://live.kuaishou.com/u/yall1102"  # 快手直播
-    url = 'https://www.huya.com/116'
+    # url = 'https://www.huya.com/116'  # 虎牙直播
+    url = 'https://www.douyu.com/topic/wzDBLS6?rid=4921614&dyshid='  # 斗鱼直播
+    url = 'https://www.douyu.com/3637778?dyshid='
+
     # print(get_douyin_stream_data(url,Cookie))
     # print(get_tiktok_stream_data(url,''))
     # print(get_kuaishou_stream_data(url))
-    print(get_huya_stream_data(url))
+    # print(get_huya_stream_data(url))
+    print(get_douyu_info_data(url))
+    print(get_douyu_stream_data("4921614",rate='-1'))
