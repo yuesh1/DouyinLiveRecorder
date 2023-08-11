@@ -4,7 +4,7 @@
 Author: Hmily
 Github:https://github.com/ihmily
 Date: 2023-07-15 23:15:00
-Update: 2023-08-07 06:41:09
+Update: 2023-08-12 02:30:52
 Copyright (c) 2023 by Hmily, All Rights Reserved.
 Function: Get live stream data.
 """
@@ -176,6 +176,30 @@ def get_douyu_stream_data(rid,rate='-1'):
     return json_data
 
 
+def get_yy_stream_data(url):
+    cid=re.search('yy.com/(.*?)/',url).group(1)
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0',
+        'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
+        'Referer': 'https://www.yy.com/',
+    }
+    request = urllib.request.Request(url, headers=headers)
+    response = urllib.request.urlopen(request, timeout=10)
+    html_str = response.read().decode('utf-8')
+    live_info = re.search('<div class="w-liveplayer-head__content">(.*)<i class="follow-i">', html_str, re.S).group(1)
+    anchor_name = re.search('<h2>(.*?)</h2>', live_info).group(1)
+
+    data = '{"head":{"seq":1691766627723,"appidstr":"0","bidstr":"121","cidstr":"'+cid+'","sidstr":"'+cid+'","uid64":0,"client_type":108,"client_ver":"5.14.13","stream_sys_ver":1,"app":"yylive_web","playersdk_ver":"5.14.13","thundersdk_ver":"0","streamsdk_ver":"5.14.13"},"client_attribute":{"client":"web","model":"","cpu":"","graphics_card":"","os":"chrome","osversion":"0","vsdk_version":"","app_identify":"","app_version":"","business":"","width":"1536","height":"864","scale":"","client_type":8,"h265":0},"avp_parameter":{"version":1,"client_type":8,"service_type":0,"imsi":0,"send_time":1691766627,"line_seq":-1,"gear":4,"ssl":1,"stream_format":0}}'
+    data_bytes = data.encode('utf-8')
+    url2=f'https://stream-manager.yy.com/v3/channel/streams?uid=0&cid={cid}&sid={cid}&appid=0&sequence=1691766112069&encode=json'
+    request = urllib.request.Request(url2,data=data_bytes, headers=headers)
+    response = urllib.request.urlopen(request, timeout=10)
+    json_str = response.read().decode('utf-8')
+    json_data = json.loads(json_str)
+    json_data['anchor_name']=anchor_name
+    return json_data
+
+
 if __name__ == '__main__':
     # 抖音直播间页面的cookie
     Cookie = ''
@@ -183,12 +207,14 @@ if __name__ == '__main__':
     # url = "https://www.tiktok.com/@pearlgaga88/live"  # Tiktok直播
     # url = "https://live.kuaishou.com/u/yall1102"  # 快手直播
     # url = 'https://www.huya.com/116'  # 虎牙直播
-    url = 'https://www.douyu.com/topic/wzDBLS6?rid=4921614&dyshid='  # 斗鱼直播
-    url = 'https://www.douyu.com/3637778?dyshid='
+    # url = 'https://www.douyu.com/topic/wzDBLS6?rid=4921614&dyshid='  # 斗鱼直播
+    # url = 'https://www.douyu.com/3637778?dyshid='
+    url = 'https://www.yy.com/22490906/22490906'
 
     # print(get_douyin_stream_data(url,Cookie))
     # print(get_tiktok_stream_data(url,''))
     # print(get_kuaishou_stream_data(url))
     # print(get_huya_stream_data(url))
-    print(get_douyu_info_data(url))
-    print(get_douyu_stream_data("4921614",rate='-1'))
+    # print(get_douyu_info_data(url))
+    # print(get_douyu_stream_data("4921614",rate='-1'))
+    print(get_yy_stream_data(url))
