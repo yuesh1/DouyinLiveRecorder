@@ -4,7 +4,7 @@
 Author: Hmily
 Github:https://github.com/ihmily
 Date: 2023-07-15 23:15:00
-Update: 2023-08-12 02:30:52
+Update: 2023-08-14 01:42:23
 Copyright (c) 2023 by Hmily, All Rights Reserved.
 Function: Get live stream data.
 """
@@ -200,6 +200,21 @@ def get_yy_stream_data(url):
     return json_data
 
 
+def get_bilibili_stream_data(url):
+    headers = {
+        'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0',
+        'Accept':'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+        'Referer':'https://live.bilibili.com/?spm_id_from=333.1296.0.0',
+    }
+    request = urllib.request.Request(url, headers=headers)
+    response = urllib.request.urlopen(request, timeout=10)
+    html_str = response.read().decode('utf-8')
+    json_str=re.search('<script>window.__NEPTUNE_IS_MY_WAIFU__=(.*?)</script><script>',html_str,re.S).group(1)
+    json_data=json.loads(json_str)
+    return json_data
+
+
+
 if __name__ == '__main__':
     # 抖音直播间页面的cookie
     Cookie = ''
@@ -209,7 +224,9 @@ if __name__ == '__main__':
     # url = 'https://www.huya.com/116'  # 虎牙直播
     # url = 'https://www.douyu.com/topic/wzDBLS6?rid=4921614&dyshid='  # 斗鱼直播
     # url = 'https://www.douyu.com/3637778?dyshid='
-    url = 'https://www.yy.com/22490906/22490906'
+    # url = 'https://www.yy.com/22490906/22490906'  # YY直播
+    url = 'https://live.bilibili.com/21593109'  # b站直播
+
 
     # print(get_douyin_stream_data(url,Cookie))
     # print(get_tiktok_stream_data(url,''))
@@ -217,4 +234,5 @@ if __name__ == '__main__':
     # print(get_huya_stream_data(url))
     # print(get_douyu_info_data(url))
     # print(get_douyu_stream_data("4921614",rate='-1'))
-    print(get_yy_stream_data(url))
+    # print(get_yy_stream_data(url))
+    print(get_bilibili_stream_data(url))
