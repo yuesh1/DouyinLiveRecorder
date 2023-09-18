@@ -4,7 +4,7 @@
  * Author: Hmily
  * Github:https://github.com/ihmily
  * Date: 2023-07-20 21:06:20
- * Update: 2023-09-07 23:53:07
+ * Update: 2023-09-17 20:23:00
  * Copyright (c) 2023 by Hmily, All Rights Reserved.
  * Function:Spider the live stream url
  * Address:https://github.com/ihmily/DouyinLiveRecorder
@@ -12,6 +12,7 @@
 
 
 // 本API代码只有解析抖音、快手和虎牙的，有需要其他的可自己根据源码增加
+// 注意：抖音和快手的 要添加上自己的cookie才能用 
 header('Content-type: application/json; charset=utf-8');
 
 if(empty($_GET['url'])){
@@ -51,30 +52,23 @@ function get_douyin_json_data($url) {
     'Referer: https://live.douyin.com/',
     );
     
-    $cookies='';
+    $cookies='';  # 任意抖音直播间页面的Cookie
     
     $html_str = get_curl($url,$headers,$cookies);
-    // print_r($html_str);
- 
-    $pattern = '/self\.__pace_f\.push(.*?)<\/script><div hidden id/Us';
-    $p_result = preg_match($pattern, $html_str, $matches);
-    $pattern2 = '/state\\\":(.*?),\\\"isAsianGames/';
-    $p_result2 = preg_match($pattern2, $matches[1], $matches2);
-    $cleaned_string = str_replace("\\", "", $matches2[1].'}]}');
+    $pattern = '/\{\\\"state(.*?)\"\]\)\<\/script\>\<div hidden/';
+    preg_match($pattern, $html_str, $matches);
+    $json_string = '{\"state' . explode(']\n', $matches[1])[0];
+    $cleaned_string = str_replace("\\", "", $json_string);
     $cleaned_string = preg_replace('/bdp_log=(.*?)&bdpsum=/', '', $cleaned_string);
-
     $replacements = array(
         '"[' => '[',
         ']"' => ']',
-        '"{' => '{', 
-        '}"' => '}', 
+        '"{' => '{',
+        '}"' => '}',
         'u0026' => '&'
     );
-    
     $cleaned_string = strtr($cleaned_string, $replacements);
-    $json_str='{"state":'.$cleaned_string;
-    // echo $json_str;
-    $json_data = json_decode($json_str, true);
+    $json_data = json_decode($cleaned_string, true);
     return $json_data;
 
 }
@@ -147,20 +141,24 @@ function get_kuaishou_stream_url($live_url){
     $headers = array(
         'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0',
         'Accept-Language: zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-        'Cookie:clientid=3; did=web_2e5935532808ea57f357c827b45abaf4; didv=1687682547000; client_key=65890b29; kpn=GAME_ZONE; clientid=3; did=web_2e5935532808ea57f357c827b45abaf4; client_key=65890b29; kpn=GAME_ZONE; userId=580178847; kuaishou.live.web_st=ChRrdWFpc2hvdS5saXZlLndlYi5zdBKgAQ-E2wk--dxc2ehil5tQ5PZxSAAy_WocJekwLrvD4yIZxEo4y76RBkXONqX9xSLhyX5WOyhWdsXrwH-Nj0RTgM4csF_UwnsIclnnZT6WNO2tfB3fmNHvZHAIRtqDl6hXsS1x8vwgHCii65me0EiPh1LK855TafkNx9A7wrTma6XPlCPL8L1GNKTjtiQB2L7Y0kuOp-l0zVzIidHhFvGXfFEaEgCrAu8bFEUPixNgRvVq1Nb0ZSIghKUYro_uVYFHrcP3wJ93ACmwb-oSRGVtcLhGUdaI43UoBTAB; kuaishou.live.web_ph=c371edbd1ecfdc90fb87ae8c0c8738ec6f3f; userId=580178847; kuaishou.live.bfb1s=477cb0011daca84b36b3a4676857e5a1'
+        
     );
-    $html_str = get_curl($live_url,$headers);
+    
+    $cookies = '';  # 任意快手直播间页面的cookie
+
+    $html_str = get_curl($live_url,$headers,$cookies);
     preg_match('/__INITIAL_STATE__=(.*?);\(function/', $html_str, $matches);
     $json_data = json_decode($matches[1], true);
-    $liveroom = $json_data['liveroom'];
-    $live_title=$liveroom['liveStream']['caption'];
-    $anchor_name = $liveroom['author']['name'];
+    
+    $play_list= $json_data['liveroom']['playList'][0];
+    $live_title=$play_list['liveStream']['caption'];
+    $anchor_name = $play_list['author']['name'];
     # 获取直播间状态
-    $status = $liveroom['isLiving'];  # 直播状态True是正在直播.False是未开播
+    $status = $play_list['isLiving'];  # 直播状态True是正在直播.False是未开播
     if (!$status) {
         $data=["live_status"=>'主播未开播或者直播已经结束！'];
     }else{
-        $stream_data=$liveroom['liveStream']['playUrls'][0]['adaptationSet']['representation'];
+        $stream_data=$play_list['liveStream']['playUrls'][0]['adaptationSet']['representation'];
         $data=["title"=>$live_title,'stream'=>$stream_data];
     }
     
@@ -247,10 +245,6 @@ function get_curl($url,$headers=array(),$cookies=''){
         curl_close($curl);
         return $data;
     }
-
-
-
-
 
 
 

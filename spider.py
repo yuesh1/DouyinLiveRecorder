@@ -4,7 +4,7 @@
 Author: Hmily
 Github:https://github.com/ihmily
 Date: 2023-07-15 23:15:00
-Update: 2023-09-14 00:27:55
+Update: 2023-09-17 16:59:01
 Copyright (c) 2023 by Hmily, All Rights Reserved.
 Function: Get live stream data.
 """
@@ -25,14 +25,14 @@ opener = urllib.request.build_opener(no_proxy_handler)
 
 # 直接选择从网页HTML中获取直播间数据
 def get_douyin_stream_data(url, cookies=''):
-    cookie = ''
-    if cookies != '':
-        cookie = cookies
+    if cookies == '':
+        cookies = ''
+
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0',
         'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
         'Referer': 'https://live.douyin.com/',
-        'Cookie': cookie
+        'Cookie': cookies
     }
 
     # response = requests.get(url, headers=headers)
@@ -53,12 +53,11 @@ def get_douyin_stream_data(url, cookies=''):
 
 
 def get_tiktok_stream_data(url, proxy_addr, cookies=''):
-    cookie = ''
-    if cookies != '':
-        cookie = cookies
+    if cookies == '':
+        cookies = ''
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.79',
-        'Cookie': cookie
+        'Cookie': cookies
     }
 
     if proxy_addr != '':
@@ -79,37 +78,39 @@ def get_tiktok_stream_data(url, proxy_addr, cookies=''):
     json_str = re.findall(
         '<script id="SIGI_STATE" type="application/json">(.*?)<\/script><script id="SIGI_RETRY" type="application\/json">',
         html_str)[0]
-    # print(json_str)
     json_data = json.loads(json_str)
     return json_data
 
 
 def get_kuaishou_stream_data(url, cookies=''):
-    cookie = ''
-    if cookies != '':
-        cookie = cookies
+
+    if cookies == '':
+        url2 = 'https://live.kuaishou.com/'
+        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0', }
+        req = urllib.request.Request(url2, headers=headers)
+        cookies = opener.open(req, timeout=15).getheader('Set-Cookie')
+
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0',
         'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-        'Cookie': cookie
+        'Cookie': cookies
     }
 
     req = urllib.request.Request(url, headers=headers)
     response = opener.open(req, timeout=15)
     html_str = response.read().decode('utf-8')
-    json_str = re.findall('__INITIAL_STATE__=(.*?);\(function', html_str)[0]
+    json_str = re.search('__INITIAL_STATE__=(.*?);\(function', html_str).group(1)
     json_data = json.loads(json_str)
     return json_data
 
 
 def get_huya_stream_data(url, cookies=''):
-    cookie = ''
-    if cookies != '':
-        cookie = cookies
+    if cookies == '':
+        cookies = ''
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0',
         'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-        'Cookie': cookie
+        'Cookie': cookies
     }
 
     req = urllib.request.Request(url, headers=headers)
@@ -148,7 +149,6 @@ def get_token_js(rid, did):
 
     js = execjs.compile(func_sign)
     params = js.call('sign', rid, did, t10)
-    # print(params)
     params_list = re.findall('=(.*?)(?=&|$)', params)
     return params_list
 
@@ -168,7 +168,6 @@ def get_douyu_info_data(url):
 
     html_str = response.read().decode('utf-8')
     json_str = re.search('ssr_pageContext" type="application\/json">(.*?)<\/script>', html_str).group(1)
-    # print(json_str)
     json_data = json.loads(json_str)
     return json_data
 
@@ -177,13 +176,12 @@ def get_douyu_stream_data(rid, rate='-1', cookies=''):
     did = '10000000000000000000000000003306'
     params_list = get_token_js(rid, did)
 
-    cookie = ''
-    if cookies != '':
-        cookie = cookies
+    if cookies == '':
+        cookies = ''
     headers = {
         'User-Agent': 'Mozilla/5.0 (Linux; Android 11; SAMSUNG SM-G973U) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/14.2 Chrome/87.0.4280.141 Mobile Safari/537.36',
         'Referer': 'https://m.douyu.com/3125893?rid=3125893&dyshid=0-96003918aa5365bc6dcb4933000316p1&dyshci=181',
-        'Cookie': cookie
+        'Cookie': cookies
     }
     data = {
         'v': params_list[0],
@@ -206,15 +204,13 @@ def get_douyu_stream_data(rid, rate='-1', cookies=''):
 
 def get_yy_stream_data(url, cookies=''):
     cid = re.search('yy.com/(.*?)/', url).group(1)
-
-    cookie = ''
-    if cookies != '':
-        cookie = cookies
+    if cookies == '':
+        cookies = ''
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0',
         'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
         'Referer': 'https://www.yy.com/',
-        'Cookie': cookie
+        'Cookie': cookies
     }
     req = urllib.request.Request(url, headers=headers)
     response = opener.open(req, timeout=15)
@@ -234,14 +230,13 @@ def get_yy_stream_data(url, cookies=''):
 
 
 def get_bilibili_stream_data(url, cookies=''):
-    cookie = ''
-    if cookies != '':
-        cookie = cookies
+    if cookies == '':
+        cookies = ''
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
         'Referer': 'https://live.bilibili.com/?spm_id_from=333.1296.0.0',
-        'Cookie': cookie
+        'Cookie': cookies
     }
     req = urllib.request.Request(url, headers=headers)
     response = opener.open(req, timeout=15)
@@ -254,7 +249,6 @@ def get_bilibili_stream_data(url, cookies=''):
 if __name__ == '__main__':
     # 尽量用自己的cookie，以避免默认的不可用导致无法获取数据
     dy_cookie = ''
-    ks_cookie = ''
     url = "https://live.douyin.com/745964462470"  # 抖音直播
     # url = "https://www.tiktok.com/@pearlgaga88/live"  # Tiktok直播
     # url = "https://live.kuaishou.com/u/yall1102"  # 快手直播
@@ -267,12 +261,11 @@ if __name__ == '__main__':
 
     print(get_douyin_stream_data(url, dy_cookie))
     # print(get_tiktok_stream_data(url,'http://127.0.0.1:7890'))
-    # print(get_kuaishou_stream_data(url,ks_cookie))
+    # print(get_kuaishou_stream_data(url))
     # print(get_huya_stream_data(url))
     # print(get_douyu_info_data(url))
     # print(get_douyu_stream_data("4921614",rate='-1'))
     # print(get_yy_stream_data(url))
     # print(get_bilibili_stream_data(url))
-
 
 
