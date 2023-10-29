@@ -2,9 +2,9 @@
 
 """
 Author: Hmily
-Github:https://github.com/ihmily
+GitHub:https://github.com/ihmily
 Date: 2023-07-15 23:15:00
-Update: 2023-09-30 00:39:17
+Update: 2023-10-30 01:58:23
 Copyright (c) 2023 by Hmily, All Rights Reserved.
 Function: Get live stream data.
 """
@@ -72,7 +72,7 @@ def get_tiktok_stream_data(url, proxy_addr=None, cookies=None):
     if cookies:
         headers['Cookie'] = cookies
 
-    if not proxy_addr:
+    if proxy_addr:
         proxies = {
             'http': proxy_addr,
             'https': proxy_addr
@@ -206,7 +206,8 @@ def get_douyu_info_data(url):
     response = opener.open(req, timeout=15)
 
     html_str = response.read().decode('utf-8')
-    json_str = re.search('ssr_pageContext" type="application\/json">(.*?)<\/script>', html_str).group(1)
+    json_str = re.search('\<script id\=\"vike_pageContext\" type\=\"application\/json\"\>(.*?)<\/script>',
+                         html_str).group(1)
     json_data = json.loads(json_str)
     return json_data
 
