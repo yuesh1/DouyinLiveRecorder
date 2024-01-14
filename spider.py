@@ -4,7 +4,7 @@
 Author: Hmily
 GitHub:https://github.com/ihmily
 Date: 2023-07-15 23:15:00
-Update: 2024-01-01 05:40:36
+Update: 2024-01-14 22:42:18
 Copyright (c) 2023 by Hmily, All Rights Reserved.
 Function: Get live stream data.
 """
@@ -68,7 +68,7 @@ def get_douyin_stream_data(url: str, cookies: Union[str, None] = None) -> Dict[s
 
 @trace_error_decorator
 def get_tiktok_stream_data(url: str, proxy_addr: Union[str, None] = None, cookies: Union[str, None] = None) -> Dict[
-                                str, Any]:
+    str, Any]:
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.79',
         'Cookie': ''
@@ -108,7 +108,7 @@ def get_kuaishou_stream_data(url: str, cookies: Union[str, None] = None) -> Dict
     req = urllib.request.Request(url, headers=headers)
     response = opener.open(req, timeout=15)
     html_str = response.read().decode('utf-8')
-    json_str = re.search('__INITIAL_STATE__=(.*?);\(function', html_str).group(1)
+    json_str = re.search('<script>window.__INITIAL_STATE__=(.*?);\(function', html_str).group(1)
     json_data = json.loads(json_str)
     result = {
         "type": 1,
@@ -402,8 +402,8 @@ def get_bigo_stream_url(url: str, cookies: Union[str, None] = None) -> Dict[str,
         req = urllib.request.Request(url, headers=headers)
         response = opener.open(req, timeout=15)
         html_str = response.read().decode('utf-8')
-        result['anchor_name'] = re.search('<title>(.*?)</title>',html_str,re.S).group(1)
-        
+        result['anchor_name'] = re.search('<title>(.*?)</title>', html_str, re.S).group(1)
+
     return result
 
 
@@ -538,8 +538,36 @@ def get_afreecatv_stream_url(url: str, proxy_addr: Union[str, None] = None, cook
     return result
 
 
-if __name__ == '__main__':
+# @trace_error_decorator
+def get_netease_stream_data(url: str, cookies: Union[str, None] = None) -> Dict[str, Any]:
+    headers = {
+        'accept': 'application/json, text/plain, */*',
+        'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6',
+        'referer': 'https://cc.163.com/',
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.58',
+    }
+    if cookies:
+        headers['Cookie'] = cookies
 
+    req = urllib.request.Request(url, headers=headers)
+    response = opener.open(req, timeout=15)
+    html_str = response.read().decode('utf-8')
+    json_str = re.search('<script id="__NEXT_DATA__" .* crossorigin="anonymous">(.*?)</script></body>', html_str,
+                         re.S).group(1)
+    json_data = json.loads(json_str)
+    room_data = json_data['props']['pageProps']['roomInfoInitData']
+    live_data = room_data['live']
+    result = {"is_live": False}
+    if 'quickplay' not in live_data:
+        result["anchor_name"] = room_data['nickname']
+    else:
+        result["anchor_name"] = live_data['nickname']
+        result["stream_list"] = live_data['quickplay']
+        result["is_live"] = True
+    return result
+
+
+if __name__ == '__main__':
     # 尽量用自己的cookie，以避免默认的不可用导致无法获取数据
     # 以下示例链接不保证时效性，请自行查看链接是否能正常访问
 
@@ -557,6 +585,7 @@ if __name__ == '__main__':
     # url = 'https://app.blued.cn/live?id=Mp6G2R'  # blued直播
     # url = 'https://play.afreecatv.com/sw7love'  # afreecatv直播
     # url = 'https://m.afreecatv.com/#/player/hl6260'  # afreecatv直播
+    # url = 'https://cc.163.com/583946984'
 
     print(get_douyin_stream_data(url))
     # print(get_tiktok_stream_data(url,proxy_addr=''))
@@ -570,3 +599,4 @@ if __name__ == '__main__':
     # print(get_bigo_stream_url(url))
     # print(get_blued_stream_url(url))
     # print(get_afreecatv_stream_url(url, proxy_addr=''))
+    # print(get_netease_stream_data(url))
