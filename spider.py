@@ -4,13 +4,14 @@
 Author: Hmily
 GitHub: https://github.com/ihmily
 Date: 2023-07-15 23:15:00
-Update: 2024-06-13 21:19:48
+Update: 2024-06-18 05:47:10
 Copyright (c) 2023 by Hmily, All Rights Reserved.
 Function: Get live stream data.
 """
 import gzip
 import hashlib
 import random
+import string
 import time
 import urllib.parse
 import urllib.error
@@ -28,6 +29,7 @@ from utils import (
 )
 from logger import script_path
 import http.cookiejar
+from web_rid import get_sec_user_id
 
 no_proxy_handler = urllib.request.ProxyHandler({})
 opener = urllib.request.build_opener(no_proxy_handler)
@@ -115,6 +117,12 @@ def get_params(url: str, params: str) -> Union[str, None]:
         return query_params[params][0]
 
 
+def generate_random_string(length):
+    characters = string.ascii_uppercase + string.digits
+    random_string = ''.join(random.choices(characters, k=length))
+    return random_string
+
+
 def jsonp_to_json(jsonp_str: str) -> Union[dict, None]:
     pattern = r'(\w+)\((.*)\);?$'
     match = re.search(pattern, jsonp_str)
@@ -151,6 +159,61 @@ def get_play_url_list(m3u8: str, proxy: Union[str, None] = None, header: Union[d
     url_to_bandwidth = {url: int(bandwidth) for bandwidth, url in zip(bandwidth_list, play_url_list)}
     play_url_list = sorted(play_url_list, key=lambda url: url_to_bandwidth[url], reverse=True)
     return play_url_list
+
+
+@trace_error_decorator
+def get_douyin_app_stream_data(url: str, proxy_addr: Union[str, None] = None, cookies: Union[str, None] = None) -> \
+        Dict[str, Any]:
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0',
+        'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
+        'Referer': 'https://live.douyin.com/',
+        'Cookie': ''
+    }
+    if cookies:
+        headers['Cookie'] = cookies
+
+    def get_app_data():
+        room_id, sec_uid = get_sec_user_id(url=url, proxy_addr=proxy_addr)
+        api2 = f'https://webcast.amemv.com/webcast/room/reflow/info/?verifyFp=verify_lxj5zv70_7szNlAB7_pxNY_48Vh_ALKF_GA1Uf3yteoOY&type_id=0&live_id=1&room_id={room_id}&sec_user_id={sec_uid}&version_code=99.99.99&app_id=1128'
+        json_str2 = get_req(url=api2, proxy_addr=proxy_addr, headers=headers)
+        json_data2 = json.loads(json_str2)['data']
+        room_data2 = json_data2['room']
+        room_data2['anchor_name'] = room_data2['owner']['nickname']
+        return room_data2
+
+    try:
+        web_rid = url.split('?')[0].split('live.douyin.com/')
+        if len(web_rid) > 1:
+            web_rid = web_rid[1]
+            api = f'https://live.douyin.com/webcast/room/web/enter/?aid=6383&app_name=douyin_web&live_id=1&device_platform=web&language=zh-CN&browser_language=zh-CN&browser_platform=Win32&browser_name=Chrome&browser_version=116.0.0.0&web_rid={web_rid}'
+            json_str = get_req(url=api, proxy_addr=proxy_addr, headers=headers)
+            json_data = json.loads(json_str)['data']
+            room_data = json_data['data'][0]
+            room_data['anchor_name'] = json_data['user']['nickname']
+        else:
+            room_data = get_app_data()
+
+        if 'stream_url' not in room_data:
+            raise RuntimeError('该直播类型或玩法电脑端暂未支持，请使用app端分享链接进行录制')
+        live_core_sdk_data = room_data['stream_url']['live_core_sdk_data']
+
+        if room_data['status'] == 2:
+            if live_core_sdk_data:
+                json_str = live_core_sdk_data['pull_data']['stream_data']
+                json_data = json.loads(json_str)
+                if 'origin' in json_data['data']:
+                    origin_url_list = json_data['data']['origin']['main']
+                    origin_m3u8 = {'ORIGIN': origin_url_list["hls"]}
+                    origin_flv = {'ORIGIN': origin_url_list["flv"]}
+                    hls_pull_url_map = room_data['stream_url']['hls_pull_url_map']
+                    flv_pull_url = room_data['stream_url']['flv_pull_url']
+                    room_data['stream_url']['hls_pull_url_map'] = {**origin_m3u8, **hls_pull_url_map}
+                    room_data['stream_url']['flv_pull_url'] = {**origin_flv, **flv_pull_url}
+    except Exception as e:
+        print(f"错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
+        room_data = {'anchor_name': ""}
+    return room_data
 
 
 @trace_error_decorator
@@ -203,26 +266,8 @@ def get_douyin_stream_data(url: str, proxy_addr: Union[str, None] = None, cookie
         return json_data
 
     except Exception as e:
-        print(f'失败地址：{url} 准备切换解析方法{e}')
-        web_rid = re.match('https://live.douyin.com/(\d+)', url).group(1)
-        url2 = f'https://live.douyin.com/webcast/room/web/enter/?aid=6383&app_name=douyin_web&live_id=1&device_platform=web&language=zh-CN&browser_language=zh-CN&browser_platform=Win32&browser_name=Chrome&browser_version=116.0.0.0&web_rid={web_rid}'
-        json_str = get_req(url=url2, proxy_addr=proxy_addr, headers=headers)
-        json_data = json.loads(json_str)['data']
-        room_data = json_data['data'][0]
-        room_data['anchor_name'] = json_data['user']['nickname']
-        live_core_sdk_data = room_data['stream_url']['live_core_sdk_data']
-        if live_core_sdk_data:
-            json_str = live_core_sdk_data['pull_data']['stream_data']
-            json_data = json.loads(json_str)
-            if 'origin' in json_data['data']:
-                origin_url_list = json_data['data']['origin']['main']
-                origin_m3u8 = {'ORIGIN': origin_url_list["hls"]}
-                origin_flv = {'ORIGIN': origin_url_list["flv"]}
-                hls_pull_url_map = room_data['stream_url']['hls_pull_url_map']
-                flv_pull_url = room_data['stream_url']['flv_pull_url']
-                room_data['stream_url']['hls_pull_url_map'] = {**origin_m3u8, **hls_pull_url_map}
-                room_data['stream_url']['flv_pull_url'] = {**origin_flv, **flv_pull_url}
-        return room_data
+        print(f'第一次获取数据失败：{url} 准备切换解析方法{e}')
+        return get_douyin_app_stream_data(url=url, proxy_addr=proxy_addr, cookies=cookies)
 
 
 @trace_error_decorator
@@ -1469,7 +1514,8 @@ def get_popkontv_stream_url(
 
 @trace_error_decorator
 def login_twitcasting(
-        account_type: str, username: str, password: str, proxy_addr: Union[str, None] = None, cookies: Union[str, None] = None
+        account_type: str, username: str, password: str, proxy_addr: Union[str, None] = None,
+        cookies: Union[str, None] = None
 ) -> Union[str, None]:
     headers = {
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
@@ -1557,7 +1603,8 @@ def get_twitcasting_stream_url(
         anchor_name, live_status = get_data(headers)
     except AttributeError:
         print('获取TwitCasting数据失败，正在尝试登录...')
-        new_cookie = login_twitcasting(account_type=account_type, username=username, password=password, proxy_addr=proxy_addr, cookies=cookies)
+        new_cookie = login_twitcasting(account_type=account_type, username=username, password=password,
+                                       proxy_addr=proxy_addr, cookies=cookies)
         if not new_cookie:
             raise RuntimeError('TwitCasting登录失败,请检查配置文件中的账号密码是否正确')
         print('TwitCasting 登录成功！开始获取数据...')
@@ -1636,9 +1683,8 @@ def get_baidu_stream_data(url: str, proxy_addr: Union[str, None] = None, cookies
 
 
 @trace_error_decorator
-def get_weibo_stream_url(url: str, proxy_addr: Union[str, None] = None, cookies: Union[str, None] = None) -> \
+def get_weibo_stream_data(url: str, proxy_addr: Union[str, None] = None, cookies: Union[str, None] = None) -> \
         Dict[str, Any]:
-
     headers = {
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6',
         'Cookie': '',
@@ -1678,9 +1724,12 @@ def get_weibo_stream_url(url: str, proxy_addr: Union[str, None] = None, cookies:
         if live_status == 1:
             result["is_live"] = True
             play_url_list = json_data['data']['item']['stream_info']['pull']
-            result['m3u8_url'] = play_url_list['live_origin_hls_url']
-            result['flv_url'] = play_url_list['live_origin_flv_url']
-            result['record_url'] = play_url_list['live_origin_hls_url']
+            m3u8_url = play_url_list['live_origin_hls_url']
+            flv_url = play_url_list['live_origin_flv_url']
+            result['play_url_list'] = [
+                {"m3u8_url": m3u8_url, "flv_url": flv_url},
+                {"m3u8_url": m3u8_url.split('_')[0] + '.m3u8', "flv_url": flv_url.split('_')[0] + '.flv'}
+            ]
 
     return result
 
@@ -2039,6 +2088,72 @@ def get_showroom_stream_data(url: str, proxy_addr: Union[str, None] = None, cook
     return result
 
 
+@trace_error_decorator
+def get_acfun_sign_params(proxy_addr: Union[str, None] = None, cookies: Union[str, None] = None) -> \
+        Tuple[Any, str, Any]:
+    did = f'web_{generate_random_string(16)}'
+    headers = {
+        'referer': 'https://live.acfun.cn/',
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36 Edg/121.0.0.0',
+        'cookie': f'_did={did};',
+    }
+    if cookies:
+        headers['Cookie'] = cookies
+    data = {
+        'sid': 'acfun.api.visitor',
+    }
+    api = 'https://id.app.acfun.cn/rest/app/visitor/login'
+    json_str = get_req(api, data=data, proxy_addr=proxy_addr, headers=headers)
+    json_data = json.loads(json_str)
+    user_id = json_data["userId"]
+    visitor_st = json_data["acfun.api.visitor_st"]
+    return user_id, did, visitor_st
+
+
+@trace_error_decorator
+def get_acfun_stream_data(url: str, proxy_addr: Union[str, None] = None, cookies: Union[str, None] = None) -> \
+        Dict[str, Any]:
+    headers = {
+        'referer': 'https://live.acfun.cn/live/17912421',
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36 Edg/121.0.0.0',
+    }
+    if cookies:
+        headers['Cookie'] = cookies
+
+    author_id = url.split('?')[0].rsplit('/', maxsplit=1)[1]
+    user_info_api = f'https://live.acfun.cn/rest/pc-direct/user/userInfo?userId={author_id}'
+    json_str = get_req(user_info_api, proxy_addr=proxy_addr, headers=headers)
+    json_data = json.loads(json_str)
+    anchor_name = json_data['profile']['name']
+    status = 'liveId' in json_data['profile']
+    result = {"anchor_name": anchor_name, "is_live": False}
+    if status:
+        result["is_live"] = True
+        user_id, did, visitor_st = get_acfun_sign_params(proxy_addr=proxy_addr, cookies=cookies)
+        params = {
+            'subBiz': 'mainApp',
+            'kpn': 'ACFUN_APP',
+            'kpf': 'PC_WEB',
+            'userId': user_id,
+            'did': did,
+            'acfun.api.visitor_st': visitor_st,
+        }
+
+        data = {
+            'authorId': author_id,
+            'pullStreamType': 'FLV',
+        }
+        play_api = f'https://api.kuaishouzt.com/rest/zt/live/web/startPlay?{urllib.parse.urlencode(params)}'
+        json_str = get_req(play_api, data=data, proxy_addr=proxy_addr, headers=headers)
+        json_data = json.loads(json_str)
+        videoPlayRes = json_data['data']['videoPlayRes']
+        play_url_list = json.loads(videoPlayRes)['liveAdaptiveManifest'][0]['adaptationSet']['representation']
+        play_url_list = sorted(play_url_list, key=lambda x: x['bitrate'], reverse=True)
+        result['play_url_list'] = play_url_list
+
+    return result
+
+
 if __name__ == '__main__':
     # 尽量用自己的cookie，以避免默认的不可用导致无法获取数据
     # 以下示例链接不保证时效性，请自行查看链接是否能正常访问
@@ -2080,8 +2195,10 @@ if __name__ == '__main__':
     # room_url = 'https://www.7u66.com/100960'  # 流星直播
     # room_url = 'https://www.showroom-live.com/room/profile?room_id=511033'  # showroom
     # room_url = 'https://www.showroom-live.com/r/TPS0728'  # showroom
+    # room_url = 'https://live.acfun.cn/live/17912421'  # Acfun
 
     print(get_douyin_stream_data(room_url, proxy_addr=''))
+    # print(get_douyin_app_stream_data(room_url, proxy_addr=''))
     # print(get_tiktok_stream_data(room_url, proxy_addr=''))
     # print(get_kuaishou_stream_data2(room_url, proxy_addr=''))
     # print(get_huya_stream_data(room_url, proxy_addr=''))
@@ -2110,3 +2227,4 @@ if __name__ == '__main__':
     # print(get_huajiao_stream_url(room_url, proxy_addr=''))
     # print(get_liuxing_stream_url(room_url, proxy_addr=''))
     # print(get_showroom_stream_data(room_url, proxy_addr=''))
+    # print(get_acfun_stream_data(room_url, proxy_addr=''))
