@@ -65,66 +65,46 @@ async def get_play_url_list(m3u8: str, proxy: OptionalStr = None, header: Option
     return play_url_list
 
 
-@trace_error_decorator
-async def get_douyin_app_stream_data(url: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None) -> dict:
+async def get_douyin_web_stream_data(url: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None):
     headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0',
-        'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-        'Referer': 'https://live.douyin.com/',
-        'Cookie': ''
+        'cookie': '',
+        'referer': 'https://live.douyin.com/335354047186',
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) '
+                      'Chrome/116.0.5845.97 Safari/537.36 Core/1.116.567.400 QQBrowser/19.7.6764.400',
     }
     if cookies:
-        headers['Cookie'] = cookies
-
-    async def get_app_data(room_id: str, sec_uid: str) -> dict:
-        app_params = {
-            "verifyFp": "verify_lxj5zv70_7szNlAB7_pxNY_48Vh_ALKF_GA1Uf3yteoOY",
-            "type_id": "0",
-            "live_id": "1",
-            "room_id": room_id,
-            "sec_user_id": sec_uid,
-            "version_code": "99.99.99",
-            "app_id": "1128"
-        }
-        api2 = f'https://webcast.amemv.com/webcast/room/reflow/info/?{urllib.parse.urlencode(app_params)}'
-        json_str2 = await async_req(url=api2, proxy_addr=proxy_addr, headers=headers)
-        json_data2 = json.loads(json_str2)['data']
-        room_data2 = json_data2['room']
-        room_data2['anchor_name'] = room_data2['owner']['nickname']
-        return room_data2
+        headers['cookie'] = cookies
 
     try:
-        web_rid = url.split('?')[0].split('live.douyin.com/')
-        if len(web_rid) > 1:
-            web_rid = web_rid[1]
-            params = {
-                "aid": "6383",
-                "app_name": "douyin_web",
-                "live_id": "1",
-                "device_platform": "web",
-                "language": "zh-CN",
-                "browser_language": "zh-CN",
-                "browser_platform": "Win32",
-                "browser_name": "Chrome",
-                "browser_version": "116.0.0.0",
-                "web_rid": web_rid,
-                'msToken': '',
-                'a_bogus': ''
+        web_rid = url.split('?')[0].split('live.douyin.com/')[-1]
+        params = {
+            "aid": "6383",
+            "app_name": "douyin_web",
+            "live_id": "1",
+            "device_platform": "web",
+            "language": "zh-CN",
+            "browser_language": "zh-CN",
+            "browser_platform": "Win32",
+            "browser_name": "Chrome",
+            "browser_version": "116.0.0.0",
+            "web_rid": web_rid,
+            'msToken': '',
+        }
 
-            }
-            api = f'https://live.douyin.com/webcast/room/web/enter/?{urllib.parse.urlencode(params)}'
+        api = f'https://live.douyin.com/webcast/room/web/enter/?{urllib.parse.urlencode(params)}'
+        a_bogus = ab_sign(urllib.parse.urlparse(api).query, headers['user-agent'])
+        api += "&a_bogus=" + a_bogus
+        try:
             json_str = await async_req(url=api, proxy_addr=proxy_addr, headers=headers)
+            if not json_str:
+                raise Exception("it triggered risk control")
             json_data = json.loads(json_str)['data']
+            if not json_data['data']:
+                raise Exception(f"{url} VR live is not supported")
             room_data = json_data['data'][0]
             room_data['anchor_name'] = json_data['user']['nickname']
-        else:
-            try:
-                data = await get_sec_user_id(url, proxy_addr=proxy_addr)
-                _room_id, _sec_uid = data
-                room_data = await get_app_data(_room_id, _sec_uid)
-            except UnsupportedUrlError:
-                unique_id = await get_unique_id(url, proxy_addr=proxy_addr)
-                return await get_douyin_stream_data(f'https://live.douyin.com/{unique_id}')
+        except Exception as e:
+            raise Exception(f"Douyin web data fetch error, because {e}.")
 
         if room_data['status'] == 2:
             if 'stream_url' not in room_data:
@@ -160,39 +140,56 @@ async def get_douyin_app_stream_data(url: str, proxy_addr: OptionalStr = None, c
     return room_data
 
 
-async def get_douyin_web_stream_data(url: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None):
+@trace_error_decorator
+async def get_douyin_app_stream_data(url: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None) -> dict:
     headers = {
-        'cookie': '',
-        'referer': 'https://live.douyin.com/335354047186',
-        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) '
-                      'Chrome/116.0.5845.97 Safari/537.36 Core/1.116.567.400 QQBrowser/19.7.6764.400',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
+                      'Chrome/141.0.0.0 Safari/537.36 Edg/141.0.0.0',
+        'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
+        'Referer': 'https://live.douyin.com/',
+        'Cookie': ''
     }
     if cookies:
-        headers['cookie'] = cookies
+        headers['Cookie'] = cookies
+
+    async def get_app_data(room_id: str, sec_uid: str) -> dict:
+        app_params = {
+            "verifyFp": "verify_hwj52020_7szNlAB7_pxNY_48Vh_ALKF_GA1Uf3yteoOY",
+            "type_id": "0",
+            "live_id": "1",
+            "room_id": room_id,
+            "sec_user_id": sec_uid,
+            "version_code": "99.99.99",
+            "app_id": "1128"
+        }
+        api2 = f'https://webcast.amemv.com/webcast/room/reflow/info/?{urllib.parse.urlencode(app_params)}'
+        a_bogus = ab_sign(urllib.parse.urlparse(api2).query, headers['User-Agent'])
+        api2 += "&a_bogus=" + a_bogus
+        try:
+            json_str2 = await async_req(url=api2, proxy_addr=proxy_addr, headers=headers)
+            if not json_str2:
+                raise Exception("it triggered risk control")
+            json_data2 = json.loads(json_str2)['data']
+            if not json_data2.get('room'):
+                raise Exception(f"{url} VR live is not supported")
+            room_data2 = json_data2['room']
+            room_data2['anchor_name'] = room_data2['owner']['nickname']
+            return room_data2
+        except Exception as e:
+            raise Exception(f"Douyin app data fetch error, because {e}.")
 
     try:
-        web_rid = url.split('?')[0].split('live.douyin.com/')[-1]
-        params = {
-            "aid": "6383",
-            "app_name": "douyin_web",
-            "live_id": "1",
-            "device_platform": "web",
-            "language": "zh-CN",
-            "browser_language": "zh-CN",
-            "browser_platform": "Win32",
-            "browser_name": "Chrome",
-            "browser_version": "116.0.0.0",
-            "web_rid": web_rid,
-            'msToken': '',
-        }
-
-        api = f'https://live.douyin.com/webcast/room/web/enter/?{urllib.parse.urlencode(params)}'
-        a_bogus = ab_sign(urllib.parse.urlparse(api).query, headers['user-agent'])
-        api += "&a_bogus=" + a_bogus
-        json_str = await async_req(url=api, proxy_addr=proxy_addr, headers=headers)
-        json_data = json.loads(json_str)['data']
-        room_data = json_data['data'][0]
-        room_data['anchor_name'] = json_data['user']['nickname']
+        web_rid = url.split('?')[0].split('live.douyin.com/')
+        if len(web_rid) > 1:
+            return await get_douyin_web_stream_data(url, proxy_addr, cookies)
+        else:
+            try:
+                data = await get_sec_user_id(url, proxy_addr=proxy_addr)
+                _room_id, _sec_uid = data
+                room_data = await get_app_data(_room_id, _sec_uid)
+            except UnsupportedUrlError:
+                unique_id = await get_unique_id(url, proxy_addr=proxy_addr)
+                return await get_douyin_stream_data(f'https://live.douyin.com/{unique_id}')
 
         if room_data['status'] == 2:
             if 'stream_url' not in room_data:
