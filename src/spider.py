@@ -25,8 +25,14 @@ import json
 import execjs
 import urllib.request
 from . import JS_SCRIPT_PATH, utils
-from .utils import trace_error_decorator, generate_random_string
-from .logger import script_path
+from .utils import (
+    generate_ms_token,
+    generate_random_string,
+    get_cookie_value,
+    set_cookie_value,
+    trace_error_decorator,
+)
+from .logger import logger, script_path
 from .room import get_sec_user_id, get_unique_id, UnsupportedUrlError
 from .http_clients.async_http import async_req
 from .ab_sign import ab_sign
@@ -77,6 +83,14 @@ async def get_douyin_web_stream_data(url: str, proxy_addr: OptionalStr = None, c
 
     try:
         web_rid = url.split('?')[0].split('live.douyin.com/')[-1]
+        cookie_header = headers.get('cookie') or headers.get('Cookie')
+        ms_token = get_cookie_value(cookie_header, 'msToken')
+        if not ms_token:
+            ms_token = generate_ms_token()
+            headers['cookie'] = set_cookie_value(cookie_header, 'msToken', ms_token)
+        elif cookie_header:
+            headers['cookie'] = set_cookie_value(cookie_header, 'msToken', ms_token)
+
         params = {
             "aid": "6383",
             "app_name": "douyin_web",
@@ -88,7 +102,7 @@ async def get_douyin_web_stream_data(url: str, proxy_addr: OptionalStr = None, c
             "browser_name": "Chrome",
             "browser_version": "116.0.0.0",
             "web_rid": web_rid,
-            'msToken': '',
+            'msToken': ms_token,
         }
 
         api = f'https://live.douyin.com/webcast/room/web/enter/?{urllib.parse.urlencode(params)}'
@@ -98,7 +112,12 @@ async def get_douyin_web_stream_data(url: str, proxy_addr: OptionalStr = None, c
             json_str = await async_req(url=api, proxy_addr=proxy_addr, headers=headers)
             if not json_str:
                 raise Exception("it triggered risk control")
-            json_data = json.loads(json_str)['data']
+            try:
+                json_data = json.loads(json_str)['data']
+            except json.JSONDecodeError as decode_error:
+                preview = json_str[:300] if isinstance(json_str, str) else str(json_str)
+                logger.error(f"Douyin web API returned non-JSON response for {url}: {preview}")
+                raise decode_error
             if not json_data['data']:
                 raise Exception(f"{url} VR live is not supported")
             room_data = json_data['data'][0]

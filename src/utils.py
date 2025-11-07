@@ -1,20 +1,24 @@
 # -*- coding: utf-8 -*-
+import base64
+import configparser
+import functools
+import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import string
-from pathlib import Path
-import functools
-import hashlib
-import re
 import traceback
+from collections import OrderedDict
+from http.cookies import CookieError, SimpleCookie
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
-from collections import OrderedDict
+
 import execjs
+
 from .logger import logger
-import configparser
 
 OptionalStr = str | None
 OptionalDict = dict | None
@@ -172,6 +176,36 @@ def generate_random_string(length: int) -> str:
     characters = string.ascii_uppercase + string.digits
     random_string = ''.join(random.choices(characters, k=length))
     return random_string
+
+
+def get_cookie_value(cookie_header: OptionalStr, key: str) -> OptionalStr:
+    if not cookie_header:
+        return None
+    cookie = SimpleCookie()
+    try:
+        cookie.load(cookie_header)
+    except CookieError:
+        return None
+    morsel = cookie.get(key)
+    if morsel:
+        return morsel.value
+    return None
+
+
+def set_cookie_value(cookie_header: OptionalStr, key: str, value: str) -> str:
+    cookie = SimpleCookie()
+    if cookie_header:
+        try:
+            cookie.load(cookie_header)
+        except CookieError:
+            cookie = SimpleCookie()  # reset on parse failure
+    cookie[key] = value
+    return '; '.join(f"{m.key}={m.value}" for m in cookie.values())
+
+
+def generate_ms_token(byte_length: int = 48) -> str:
+    token = base64.urlsafe_b64encode(os.urandom(byte_length)).decode('ascii').rstrip('=')
+    return f"{token}="
 
 
 def jsonp_to_json(jsonp_str: str) -> OptionalDict:
