@@ -2,6 +2,7 @@ import os
 import sys
 from enum import Enum, auto
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 from .utils import logger
 
 
@@ -83,8 +84,23 @@ class ProxyDetector:
         ip = port = ""
         for proto, proxy in proxies.items():
             if proxy:
-                ip, port = proxy.split(':')
-                break
+                cleaned = proxy.strip()
+                if not cleaned:
+                    continue
+                parsed = urlparse(cleaned if '://' in cleaned else f'http://{cleaned}')
+                host = parsed.hostname or ''
+                p = parsed.port
+                if host and p:
+                    ip, port = host, str(p)
+                    break
+                if ':' in cleaned and '://' not in cleaned:
+                    try:
+                        host, p = cleaned.rsplit(':', 1)
+                        if host and p.isdigit():
+                            ip, port = host, p
+                            break
+                    except ValueError:
+                        pass
         return ip, port
 
     def _is_proxy_enabled_linux(self) -> bool:

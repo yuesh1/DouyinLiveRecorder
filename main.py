@@ -21,18 +21,22 @@ import re
 import shutil
 import random
 import uuid
+import glob
+import queue
 from pathlib import Path
 import urllib.request
 from urllib.error import URLError, HTTPError
+from urllib.parse import quote
 from typing import Any
 import configparser
+import requests
 import httpx
 from src import spider, stream
 from src.proxy import ProxyDetector
 from src.utils import logger
 from src import utils
 from msg_push import (
-    dingtalk, xizhi, tg_bot, send_email, bark, ntfy, pushplus
+    dingtalk, xizhi, tg_bot, send_email, bark, ntfy, server_chan, pushplus
 )
 from ffmpeg_install import (
     check_ffmpeg, ffmpeg_path, current_env_path
@@ -73,11 +77,26 @@ text_encoding = 'utf-8-sig'
 rstr = r"[\/\\\:\*\？?\"\<\>\|&#.。,， ~！· ]"
 default_path = f'{script_path}/downloads'
 os.makedirs(default_path, exist_ok=True)
+record_root_dir = os.path.abspath(default_path)
 file_update_lock = threading.Lock()
 os_type = os.name
 clear_command = "cls" if os_type == 'nt' else "clear"
 color_obj = utils.Color()
 os.environ['PATH'] = ffmpeg_path + os.pathsep + current_env_path
+
+webdav_queue = queue.Queue()
+webdav_worker_started = False
+webdav_settings = {
+    "enabled": False,
+    "server": "",
+    "remote_dir": "",
+    "username": "",
+    "password": "",
+    "timeout": 60,
+    "keep_local": True,
+    "retry": 3,
+    "verify_ssl": True,
+}
 
 
 def signal_handler(_signal, _frame):
@@ -85,6 +104,146 @@ def signal_handler(_signal, _frame):
 
 
 signal.signal(signal.SIGTERM, signal_handler)
+
+
+def start_webdav_worker() -> None:
+    global webdav_worker_started
+    if webdav_worker_started:
+        return
+    worker = threading.Thread(target=webdav_worker, name="webdav_uploader", daemon=True)
+    worker.start()
+    webdav_worker_started = True
+
+
+def webdav_worker() -> None:
+    while True:
+        file_path, relative_path = webdav_queue.get()
+        try:
+            upload_file_via_webdav(file_path, relative_path)
+        finally:
+            webdav_queue.task_done()
+
+
+def upload_file_via_webdav(file_path: str, relative_path: str) -> None:
+    settings = webdav_settings
+    if not settings.get("enabled"):
+        return
+
+    server = settings.get("server", "").strip()
+    if not server:
+        logger.warning("WebDAV服务器地址未配置, 已跳过上传")
+        return
+
+    if not os.path.isfile(file_path):
+        logger.warning(f"WebDAV: 待上传文件不存在，跳过 {file_path}")
+        return
+
+    remote_path = build_remote_path(relative_path) or os.path.basename(file_path)
+    retries = max(1, int(settings.get("retry", 3)))
+    timeout = max(10, int(settings.get("timeout", 60)))
+    keep_local = settings.get("keep_local", True)
+    verify_ssl = settings.get("verify_ssl", True)
+    username = settings.get("username")
+    password = settings.get("password", "")
+
+    for attempt in range(1, retries + 1):
+        session = requests.Session()
+        session.verify = verify_ssl
+        if username:
+            session.auth = (username, password)
+        try:
+            ensure_remote_directories(session, remote_path, timeout, server)
+            url = build_remote_url(remote_path, server)
+            with open(file_path, 'rb') as file_obj:
+                response = session.put(
+                    url,
+                    data=file_obj,
+                    headers={'Content-Type': 'application/octet-stream'},
+                    timeout=timeout
+                )
+            if response.status_code in (200, 201, 204):
+                logger.info(f"WebDAV上传成功 -> {remote_path}")
+                if not keep_local:
+                    try:
+                        os.remove(file_path)
+                        logger.debug(f"WebDAV: 已删除本地文件 {file_path}")
+                    except OSError as err:
+                        logger.error(f"WebDAV: 删除本地文件失败 {file_path}, 错误: {err}")
+                return
+            logger.error(f"WebDAV上传失败，状态码: {response.status_code}, 响应: {response.text}")
+        except Exception as exc:
+            logger.error(f"WebDAV上传异常(第{attempt}次): {exc}")
+        time.sleep(min(5, attempt * 2))
+    logger.error(f"WebDAV: 多次上传失败，已放弃 {file_path}")
+
+
+def build_remote_path(relative_path: str) -> str:
+    remote_dir = webdav_settings.get("remote_dir", "").replace('\\', '/').strip('/')
+    cleaned_relative = relative_path.strip('/').replace('\\', '/')
+    path_parts = [segment for segment in cleaned_relative.split('/') if segment and segment not in ('.', '..')]
+    if remote_dir:
+        path_parts.insert(0, remote_dir)
+    return '/'.join(path_parts)
+
+
+def build_remote_url(remote_path: str, server: str, is_dir: bool = False) -> str:
+    base = server.rstrip('/')
+    remote_path = remote_path.strip('/')
+    if remote_path:
+        encoded = '/'.join(quote(part, safe='') for part in remote_path.split('/'))
+        url = f"{base}/{encoded}"
+    else:
+        url = base
+    if is_dir and not url.endswith('/'):
+        url += '/'
+    return url
+
+
+def ensure_remote_directories(session: requests.Session, remote_path: str, timeout: int, server: str) -> None:
+    directories = remote_path.split('/')[:-1]
+    current = ""
+    for part in directories:
+        if not part:
+            continue
+        current = f"{current}/{part}" if current else part
+        url = build_remote_url(current, server, is_dir=True)
+        try:
+            response = session.request("MKCOL", url, timeout=timeout)
+            if response.status_code in (200, 201, 204, 405):
+                continue
+        except Exception as exc:
+            logger.debug(f"WebDAV MKCOL异常: {exc}")
+
+
+def expand_output_files(path: str) -> list[str]:
+    normalized = os.path.normpath(os.path.expanduser(path))
+    if '%' in normalized:
+        pattern = re.sub(r'%0?\d+d', '*', normalized)
+        return sorted(glob.glob(pattern))
+    return [normalized]
+
+
+def get_relative_record_path(file_path: str) -> str:
+    base_dir = record_root_dir or os.path.abspath(default_path)
+    try:
+        rel_path = os.path.relpath(file_path, base_dir)
+        if rel_path.startswith('..'):
+            raise ValueError
+    except ValueError:
+        rel_path = os.path.basename(file_path)
+    return rel_path.replace('\\', '/')
+
+
+def schedule_webdav_upload(target_path: str) -> None:
+    if not webdav_settings.get("enabled") or not target_path:
+        return
+    for file_path in expand_output_files(target_path):
+        if os.path.isfile(file_path):
+            relative_path = get_relative_record_path(file_path)
+            webdav_queue.put((file_path, relative_path))
+            logger.debug(f"WebDAV: 已加入上传队列 {file_path}")
+        else:
+            logger.debug(f"WebDAV: 未找到可上传文件 {file_path}")
 
 
 def display_info() -> None:
@@ -206,6 +365,7 @@ def segment_video(converts_file_path: str, segment_save_file_path: str, segment_
             _output = subprocess.check_output(
                 ffmpeg_command, stderr=subprocess.STDOUT, startupinfo=get_startup_info(os_type)
             )
+            schedule_webdav_upload(segment_save_file_path)
             if is_original_delete:
                 time.sleep(1)
                 if os.path.exists(converts_file_path):
@@ -219,6 +379,7 @@ def segment_video(converts_file_path: str, segment_save_file_path: str, segment_
 def converts_mp4(converts_file_path: str, is_original_delete: bool = True) -> None:
     try:
         if os.path.exists(converts_file_path) and os.path.getsize(converts_file_path) > 0:
+            target_file = converts_file_path.rsplit('.', maxsplit=1)[0] + ".mp4"
             if converts_to_h264:
                 color_obj.print_colored("正在转码为MP4格式并重新编码为h264\n", color_obj.YELLOW)
                 ffmpeg_command = [
@@ -228,7 +389,7 @@ def converts_mp4(converts_file_path: str, is_original_delete: bool = True) -> No
                     "-crf", "23",
                     "-vf", "format=yuv420p",
                     "-c:a", "copy",
-                    "-f", "mp4", converts_file_path.rsplit('.', maxsplit=1)[0] + ".mp4",
+                    "-f", "mp4", target_file,
                 ]
             else:
                 color_obj.print_colored("正在转码为MP4格式\n", color_obj.YELLOW)
@@ -236,11 +397,12 @@ def converts_mp4(converts_file_path: str, is_original_delete: bool = True) -> No
                     "ffmpeg", "-i", converts_file_path,
                     "-c:v", "copy",
                     "-c:a", "copy",
-                    "-f", "mp4", converts_file_path.rsplit('.', maxsplit=1)[0] + ".mp4",
+                    "-f", "mp4", target_file,
                 ]
             _output = subprocess.check_output(
                 ffmpeg_command, stderr=subprocess.STDOUT, startupinfo=get_startup_info(os_type)
             )
+            schedule_webdav_upload(target_file)
             if is_original_delete:
                 time.sleep(1)
                 if os.path.exists(converts_file_path):
@@ -254,12 +416,14 @@ def converts_mp4(converts_file_path: str, is_original_delete: bool = True) -> No
 def converts_m4a(converts_file_path: str, is_original_delete: bool = True) -> None:
     try:
         if os.path.exists(converts_file_path) and os.path.getsize(converts_file_path) > 0:
+            target_file = converts_file_path.rsplit('.', maxsplit=1)[0] + ".m4a"
             _output = subprocess.check_output([
                 "ffmpeg", "-i", converts_file_path,
                 "-n", "-vn",
                 "-c:a", "aac", "-bsf:a", "aac_adtstoasc", "-ab", "320k",
-                converts_file_path.rsplit('.', maxsplit=1)[0] + ".m4a",
+                target_file,
             ], stderr=subprocess.STDOUT, startupinfo=get_startup_info(os_type))
+            schedule_webdav_upload(target_file)
             if is_original_delete:
                 time.sleep(1)
                 if os.path.exists(converts_file_path):
@@ -344,6 +508,7 @@ def push_message(record_name: str, live_url: str, content: str) -> None:
         'NTFY': lambda: ntfy(
             ntfy_api, title=msg_title, content=content, tags=ntfy_tags, action_url=live_url, email=ntfy_email
         ),
+        'SERVER酱': lambda: server_chan(server_chan_key, msg_title, content),
         'PUSHPLUS': lambda: pushplus(pushplus_token, msg_title, content),
     }
 
@@ -415,6 +580,7 @@ def direct_download_stream(source_url: str, save_path: str, record_name: str, li
                         f.write(chunk)
                         downloaded += len(chunk)
                 print()
+                schedule_webdav_upload(save_path)
                 return True
     except Exception as e:
         logger.error(f"FLV下载错误: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
@@ -487,6 +653,11 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
             script_command = script_command.strip() + ' ' + ' '.join(params)
             run_script(script_command)
             logger.debug("脚本命令执行结束!")
+
+        save_type_upper = (save_type or '').upper()
+        upload_original = not (converts_to_mp4 and save_type_upper in {'TS', 'FLV', 'MKV'})
+        if upload_original:
+            schedule_webdav_upload(save_file_path)
 
     else:
         color_obj.print_colored(f"\n{record_name} {stop_time} 直播录制出错,返回码: {return_code}\n", color_obj.RED)
@@ -1747,6 +1918,8 @@ def read_config_value(config_parser: configparser.RawConfigParser, section: str,
             config_parser.add_section('Authorization')
         if '账号密码' not in config_parser.sections():
             config_parser.add_section('账号密码')
+        if 'WebDAV' not in config_parser.sections():
+            config_parser.add_section('WebDAV')
         return config_parser.get(section, option)
     except (configparser.NoSectionError, configparser.NoOptionError):
         config_parser.set(section, option, str(default_value))
@@ -1804,6 +1977,8 @@ while True:
         logger.error(f"发生 I/O 错误: {err}")
 
     video_save_path = read_config_value(config, '录制设置', '直播保存路径(不填则默认)', "")
+    record_storage_root = video_save_path if video_save_path.strip() else default_path
+    record_root_dir = os.path.abspath(record_storage_root)
     folder_by_author = options.get(read_config_value(config, '录制设置', '保存文件夹是否以作者区分', "是"), False)
     folder_by_time = options.get(read_config_value(config, '录制设置', '保存文件夹是否以时间区分', "否"), False)
     folder_by_title = options.get(read_config_value(config, '录制设置', '保存文件夹是否以标题区分', "否"), False)
@@ -1859,6 +2034,7 @@ while True:
     ntfy_tags = read_config_value(config, '推送配置', 'ntfy推送标签', "tada")
     ntfy_email = read_config_value(config, '推送配置', 'ntfy推送邮箱', "")
     pushplus_token = read_config_value(config, '推送配置', 'pushplus推送token', "")
+    server_chan_key = read_config_value(config, '推送配置', 'server酱sendkey', "")
     push_message_title = read_config_value(config, '推送配置', '自定义推送标题', "直播间状态更新通知")
     begin_push_message_text = read_config_value(config, '推送配置', '自定义开播推送内容', "")
     over_push_message_text = read_config_value(config, '推送配置', '自定义关播推送内容', "")
@@ -1877,6 +2053,34 @@ while True:
     twitcasting_username = read_config_value(config, '账号密码', 'twitcasting账号', '')
     twitcasting_password = read_config_value(config, '账号密码', 'twitcasting密码', '')
     popkontv_access_token = read_config_value(config, 'Authorization', 'popkontv_token', '')
+    webdav_enabled = options.get(read_config_value(config, 'WebDAV', '启用WebDAV上传(是/否)', "否"), False)
+    webdav_server = read_config_value(config, 'WebDAV', 'WebDAV服务器地址', "")
+    webdav_remote_dir = read_config_value(config, 'WebDAV', 'WebDAV远程目录', "")
+    webdav_username = read_config_value(config, 'WebDAV', 'WebDAV用户名', "")
+    webdav_password = read_config_value(config, 'WebDAV', 'WebDAV密码', "")
+    webdav_timeout_str = read_config_value(config, 'WebDAV', 'WebDAV超时时间(秒)', 60)
+    webdav_timeout = int(str(webdav_timeout_str).strip() or 60)
+    webdav_keep_local = options.get(
+        read_config_value(config, 'WebDAV', 'WebDAV上传完成后保留本地文件(是/否)', "是"), True
+    )
+    webdav_retry_str = read_config_value(config, 'WebDAV', 'WebDAV最大重试次数', 3)
+    webdav_retry = int(str(webdav_retry_str).strip() or 3)
+    webdav_ignore_ssl = options.get(
+        read_config_value(config, 'WebDAV', 'WebDAV忽略证书验证(是/否)', "否"), False
+    )
+    webdav_settings.update({
+        "enabled": webdav_enabled,
+        "server": webdav_server,
+        "remote_dir": webdav_remote_dir,
+        "username": webdav_username,
+        "password": webdav_password,
+        "timeout": max(10, webdav_timeout),
+        "keep_local": webdav_keep_local,
+        "retry": max(1, webdav_retry),
+        "verify_ssl": not webdav_ignore_ssl,
+    })
+    if webdav_enabled and not webdav_worker_started:
+        start_webdav_worker()
     dy_cookie = read_config_value(config, 'Cookie', '抖音cookie', '')
     ks_cookie = read_config_value(config, 'Cookie', '快手cookie', '')
     tiktok_cookie = read_config_value(config, 'Cookie', 'tiktok_cookie', '')

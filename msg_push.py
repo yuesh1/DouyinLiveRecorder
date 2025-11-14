@@ -12,6 +12,7 @@ import json
 import base64
 import urllib.request
 import urllib.error
+import urllib.parse
 import smtplib
 from email.header import Header
 from email.mime.multipart import MIMEMultipart
@@ -213,6 +214,38 @@ def ntfy(api: str, title: str = "message", content: str = 'test', tags: str = 't
     return {"success": success, "error": error}
 
 
+def server_chan(send_key: str, title: str, content: str) -> Dict[str, Any]:
+    success = []
+    error = []
+    key_list = [k.strip() for k in send_key.replace('，', ',').split(',')] if send_key.strip() else []
+
+    for key in key_list:
+        if not key:
+            continue
+        json_data = {
+            'title': title,
+            'desp': content
+        }
+        try:
+            url = f'https://sctapi.ftqq.com/{key}.send'
+            data = urllib.parse.urlencode(json_data).encode('utf-8')
+            req = urllib.request.Request(
+                url, data=data, headers={'Content-Type': 'application/x-www-form-urlencoded'}
+            )
+            response = opener.open(req, timeout=10)
+            json_str = response.read().decode("utf-8")
+            resp_data = json.loads(json_str)
+            if resp_data.get('code') == 0:
+                success.append(key)
+            else:
+                error.append(key)
+                print(f'Server酱推送失败, SendKey：{key}, 失败信息：{resp_data.get("message", "未知错误")}')
+        except Exception as e:
+            error.append(key)
+            print(f'Server酱推送失败, SendKey：{key}, 错误信息:{e}')
+    return {"success": success, "error": error}
+
+
 def pushplus(token: str, title: str, content: str) -> Dict[str, Any]:
     """
     PushPlus推送通知
@@ -289,6 +322,9 @@ if __name__ == '__main__':
         title="直播推送",
         content="xxx已开播",
     )
+
+    server_chan_key = ''  # https://sct.ftqq.com/ 处获取 SendKey
+    # server_chan(server_chan_key, send_title, send_content)
 
     # PushPlus推送通知
     pushplus_token = ''  # 替换成自己的PushPlus Token，获取地址：https://www.pushplus.plus/
