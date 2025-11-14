@@ -2,7 +2,7 @@ version: '3.8'
 
 services:
   app:
-    image: douyin-live-recorder:latest
+    image: 192.0.2.1:5000/douyin-live-recorder:latest
     environment:
       - TERM=xterm-256color
     tty: true
