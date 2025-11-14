@@ -325,7 +325,11 @@ def adjust_max_request() -> None:
 
 
 def push_message(record_name: str, live_url: str, content: str) -> None:
-    msg_title = push_message_title.strip() or "直播间状态更新通知"
+    msg_title_template = push_message_title.strip() or "直播间状态更新通知"
+    if '[直播间名称]' in msg_title_template:
+        msg_title = msg_title_template.replace('[直播间名称]', record_name)
+    else:
+        msg_title = f"{msg_title_template} - {record_name}"
     push_functions = {
         '微信': lambda: xizhi(xizhi_api_url, msg_title, content),
         '钉钉': lambda: dingtalk(dingtalk_api_url, content, dingtalk_phone_num, dingtalk_is_atall),
