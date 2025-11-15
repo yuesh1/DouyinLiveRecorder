@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>DouyinLiveRecorder 控制台</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <style>
+        :root {
+            color-scheme: light dark;
+            --bg: #0f172a;
+            --card: #1e293b;
+            --accent: #38bdf8;
+            --text: #f1f5f9;
+            --muted: #94a3b8;
+            --success: #4ade80;
+            --error: #fb7185;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: "Segoe UI", "PingFang SC", sans-serif;
+            background: var(--bg);
+            color: var(--text);
+        }
+        header {
+            padding: 18px 32px;
+            font-size: 1.4rem;
+            font-weight: 600;
+            background: #020617;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        header span {
+            font-size: 0.9rem;
+            color: var(--muted);
+        }
+        main {
+            padding: 24px;
+            display: grid;
+            gap: 18px;
+        }
+        section {
+            background: var(--card);
+            border-radius: 14px;
+            padding: 18px;
+            box-shadow: 0 15px 35px rgba(0, 0, 0, 0.2);
+        }
+        h2 {
+            margin: 0 0 12px;
+            font-size: 1.1rem;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+        }
+        .muted {
+            color: var(--muted);
+            font-size: 0.85rem;
+        }
+        th, td {
+            padding: 8px 6px;
+            text-align: left;
+            border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+        }
+        tr:last-child td {
+            border-bottom: none;
+        }
+        th {
+            color: var(--muted);
+            font-weight: 500;
+            font-size: 0.9rem;
+        }
+        .pill {
+            padding: 2px 8px;
+            border-radius: 999px;
+            background: rgba(56, 189, 248, 0.15);
+            color: var(--accent);
+            font-size: 0.8rem;
+        }
+        form {
+            display: grid;
+            gap: 12px;
+        }
+        label {
+            font-size: 0.9rem;
+            color: var(--muted);
+        }
+        input, select, textarea, button {
+            width: 100%;
+            padding: 10px;
+            border-radius: 10px;
+            border: 1px solid rgba(148, 163, 184, 0.3);
+            font-size: 0.95rem;
+            background: rgba(15, 23, 42, 0.4);
+            color: var(--text);
+        }
+        button {
+            cursor: pointer;
+            background: var(--accent);
+            color: #0f172a;
+            border: none;
+            font-weight: 600;
+        }
+        button:hover {
+            opacity: 0.9;
+        }
+        .grid {
+            display: grid;
+            gap: 18px;
+        }
+        @media (min-width: 1100px) {
+            .grid {
+                grid-template-columns: 2fr 1fr;
+            }
+        }
+        .config-section {
+            max-height: 320px;
+            overflow: auto;
+        }
+        .accordion {
+            margin-bottom: 10px;
+            border: 1px solid rgba(148, 163, 184, 0.2);
+            border-radius: 10px;
+        }
+        .accordion summary {
+            cursor: pointer;
+            padding: 8px 12px;
+            background: rgba(15, 23, 42, 0.6);
+            border-radius: 10px;
+        }
+        .accordion summary::-webkit-details-marker {
+            display: none;
+        }
+        .accordion div {
+            padding: 10px 14px 14px;
+            border-top: 1px solid rgba(148, 163, 184, 0.2);
+            font-size: 0.9rem;
+        }
+        .alert {
+            padding: 10px 14px;
+            border-radius: 10px;
+            margin-bottom: 12px;
+            font-size: 0.9rem;
+        }
+        .alert.success { background: rgba(74, 222, 128, 0.15); color: var(--success); }
+        .alert.error { background: rgba(251, 113, 133, 0.15); color: var(--error); }
+    </style>
+</head>
+<body>
+<header>
+    <div>
+        DouyinLiveRecorder 控制台
+        <span id="runtime-status">加载中...</span>
+    </div>
+    <button id="refresh-button" style="width:auto;padding:8px 16px;">立即刷新</button>
+</header>
+<main>
+    <section>
+        <h2>实时监控</h2>
+        <div id="live-container">
+            <p>正在加载...</p>
+        </div>
+    </section>
+    <div class="grid">
+        <section>
+            <h2>监控列表</h2>
+            <div id="rooms-container">
+                <p>正在加载...</p>
+            </div>
+        </section>
+        <section>
+            <h2>新增监控</h2>
+            <div id="form-alert"></div>
+            <form id="room-form">
+                <div>
+                    <label for="room-url">直播间地址</label>
+                    <input id="room-url" type="url" placeholder="https://live.douyin.com/xxxx" required>
+                </div>
+                <div>
+                    <label for="room-anchor">主播昵称</label>
+                    <input id="room-anchor" type="text" placeholder="可选，默认使用链接昵称">
+                </div>
+                <div>
+                    <label for="room-quality">录制画质</label>
+                    <select id="room-quality">
+                        <option value="原画">原画</option>
+                        <option value="蓝光">蓝光</option>
+                        <option value="超清">超清</option>
+                        <option value="高清">高清</option>
+                        <option value="标清">标清</option>
+                        <option value="流畅">流畅</option>
+                    </select>
+                </div>
+                <button type="submit">添加直播间</button>
+            </form>
+        </section>
+    </div>
+    <section class="config-section">
+        <h2>配置概览</h2>
+        <div id="config-container">
+            <p>正在加载配置...</p>
+        </div>
+    </section>
+</main>
+<script>
+    const liveContainer = document.getElementById('live-container');
+    const roomsContainer = document.getElementById('rooms-container');
+    const configContainer = document.getElementById('config-container');
+    const statusLabel = document.getElementById('runtime-status');
+    const formAlert = document.getElementById('form-alert');
+
+    async function fetchJSON(path, options = {}) {
+        const response = await fetch(path, options);
+        const data = await response.json();
+        if (!response.ok) {
+            throw new Error(data.error || '请求失败');
+        }
+        return data;
+    }
+
+    function renderLive(liveList) {
+        if (!liveList.length) {
+            liveContainer.innerHTML = '<p>当前没有正在录制的直播。</p>';
+            return;
+        }
+        const rows = liveList.map(item => `
+            <tr>
+                <td>
+                    <div>${item.anchor_name}</div>
+                    <div class="muted" style="color:var(--muted);font-size:0.85rem;">${item.platform}</div>
+                </td>
+                <td>${item.quality || '未知'}</td>
+                <td>${formatDuration(item.duration)}</td>
+                <td><a href="${item.live_url}" target="_blank" style="color:var(--accent);">进入直播</a></td>
+            </tr>
+        `).join('');
+        liveContainer.innerHTML = `
+            <table>
+                <thead>
+                    <tr>
+                        <th>主播</th>
+                        <th>画质</th>
+                        <th>已录制时长</th>
+                        <th>链接</th>
+                    </tr>
+                </thead>
+                <tbody>${rows}</tbody>
+            </table>
+        `;
+    }
+
+    function renderRooms(rooms) {
+        if (!rooms.length) {
+            roomsContainer.innerHTML = '<p>尚未配置直播间。</p>';
+            return;
+        }
+        const rows = rooms.map(room => `
+            <tr>
+                <td>${room.anchor || '未命名'}</td>
+                <td>${room.quality}</td>
+                <td>${room.commented ? '<span class="pill">已暂停</span>' : '<span class="pill" style="background:rgba(74,222,128,0.15);color:var(--success);">监控中</span>'}</td>
+                <td><a href="${room.url}" target="_blank" style="color:var(--accent);">打开</a></td>
+            </tr>
+        `).join('');
+        roomsContainer.innerHTML = `
+            <table>
+                <thead>
+                    <tr>
+                        <th>主播</th>
+                        <th>画质</th>
+                        <th>状态</th>
+                        <th>链接</th>
+                    </tr>
+                </thead>
+                <tbody>${rows}</tbody>
+            </table>
+        `;
+    }
+
+    function renderConfig(config) {
+        const sections = Object.entries(config).map(([section, values]) => {
+            const rows = Object.entries(values)
+                .map(([key, value]) => `<div><strong>${key}</strong>: ${sanitize(value)}</div>`)
+                .join('');
+            return `
+                <details class="accordion">
+                    <summary>${section}</summary>
+                    <div>${rows}</div>
+                </details>
+            `;
+        }).join('');
+        configContainer.innerHTML = sections || '<p>未读取到配置内容。</p>';
+    }
+
+    function setAlert(message, type = 'success') {
+        formAlert.innerHTML = `<div class="alert ${type}">${message}</div>`;
+        setTimeout(() => formAlert.innerHTML = '', 4000);
+    }
+
+    function sanitize(value) {
+        if (typeof value !== 'string') return value;
+        return value.replace(/[<>]/g, '');
+    }
+
+    function formatDuration(seconds) {
+        seconds = Math.max(0, Number(seconds) || 0);
+        const h = Math.floor(seconds / 3600);
+        const m = Math.floor((seconds % 3600) / 60);
+        const s = seconds % 60;
+        return [h, m, s].map(n => String(n).padStart(2, '0')).join(':');
+    }
+
+    async function refreshAll() {
+        try {
+            const [status, live, rooms, config] = await Promise.all([
+                fetchJSON('/api/status'),
+                fetchJSON('/api/live'),
+                fetchJSON('/api/rooms'),
+                fetchJSON('/api/config')
+            ]);
+            statusLabel.textContent = `监控中 ${status.monitoring} 个直播 | 更新时间 ${new Date(status.timestamp).toLocaleTimeString()}`;
+            renderLive(live.live || []);
+            renderRooms(rooms.rooms || []);
+            renderConfig(config.config || {});
+        } catch (error) {
+            console.error(error);
+            statusLabel.textContent = '加载失败，请检查服务是否运行';
+        }
+    }
+
+    document.getElementById('room-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const payload = {
+            url: document.getElementById('room-url').value.trim(),
+            anchor: document.getElementById('room-anchor').value.trim(),
+            quality: document.getElementById('room-quality').value
+        };
+        try {
+            await fetchJSON('/api/rooms', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            setAlert('新增监控成功 🎉');
+            document.getElementById('room-form').reset();
+            await refreshAll();
+        } catch (error) {
+            setAlert(error.message, 'error');
+        }
+    });
+
+    document.getElementById('refresh-button').addEventListener('click', refreshAll);
+
+    refreshAll();
+    setInterval(refreshAll, 10000);
+</script>
+</body>
+</html>

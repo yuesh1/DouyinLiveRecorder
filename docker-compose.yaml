@@ -8,6 +8,8 @@ services:
     tty: true
     stdin_open: true
     #build: .
+    ports:
+      - "8721:8721"
     volumes:
       - ./config:/app/config
       - ./logs:/app/logs
