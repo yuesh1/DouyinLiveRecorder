@@ -1,0 +1,24 @@
+services:
+  douyin-live-recorder:
+    image: douyin-live-recorder:latest
+    container_name: douyin-live-recorder
+    restart: always
+    build: .
+    environment:
+      TZ: Asia/Shanghai
+      TERM: xterm-256color
+    tty: true
+    stdin_open: true
+    ports:
+      - "8721:8721"
+    volumes:
+      - /opt/docker/config/douyin-live-recorder:/app/config
+      - /opt/docker/data/douyin-live-recorder/downloads:/app/downloads
+      - /opt/docker/data/douyin-live-recorder/backup_config:/app/backup_config
+      - /opt/docker/logs/douyin-live-recorder:/app/logs
+    networks:
+      - home-lan
+
+networks:
+  home-lan:
+    external: true
