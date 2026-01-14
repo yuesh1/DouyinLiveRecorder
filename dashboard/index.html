@@ -116,6 +116,86 @@
         .btn-delete:hover {
             opacity: 0.8;
         }
+        .btn-toggle {
+            background: #f59e0b;
+            color: white;
+            padding: 4px 12px;
+            border-radius: 6px;
+            font-size: 0.85rem;
+            width: auto;
+            margin-right: 4px;
+        }
+        .btn-toggle:hover {
+            opacity: 0.8;
+        }
+        .btn-edit {
+            background: #8b5cf6;
+            color: white;
+            padding: 4px 12px;
+            border-radius: 6px;
+            font-size: 0.85rem;
+            width: auto;
+            margin-right: 4px;
+        }
+        .btn-edit:hover {
+            opacity: 0.8;
+        }
+        .btn-small {
+            padding: 6px 12px;
+            font-size: 0.85rem;
+            width: auto;
+            margin-right: 8px;
+        }
+        .action-buttons {
+            display: flex;
+            gap: 4px;
+            flex-wrap: wrap;
+        }
+        .checkbox {
+            width: auto;
+            margin-right: 8px;
+        }
+        .toolbar {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 12px;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+        .modal {
+            display: none;
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0, 0, 0, 0.7);
+            z-index: 1000;
+            align-items: center;
+            justify-content: center;
+        }
+        .modal.show {
+            display: flex;
+        }
+        .modal-content {
+            background: var(--card);
+            border-radius: 14px;
+            padding: 24px;
+            max-width: 500px;
+            width: 90%;
+            box-shadow: 0 25px 50px rgba(0, 0, 0, 0.5);
+        }
+        .modal-header {
+            font-size: 1.2rem;
+            font-weight: 600;
+            margin-bottom: 16px;
+        }
+        .modal-footer {
+            display: flex;
+            gap: 8px;
+            margin-top: 16px;
+            justify-content: flex-end;
+        }
         .grid {
             display: grid;
             gap: 18px;
@@ -176,6 +256,12 @@
     <div class="grid">
         <section>
             <h2>监控列表</h2>
+            <div class="toolbar">
+                <button id="batch-delete-btn" class="btn-small btn-delete" style="display:none;">批量删除</button>
+                <button id="select-all-btn" class="btn-small" style="display:none;">全选</button>
+                <button id="toggle-select-btn" class="btn-small">批量操作</button>
+                <span id="selected-count" style="color:var(--muted);font-size:0.9rem;"></span>
+            </div>
             <div id="rooms-container">
                 <p>正在加载...</p>
             </div>
@@ -214,12 +300,48 @@
         </div>
     </section>
 </main>
+
+<!-- 编辑模态框 -->
+<div id="edit-modal" class="modal">
+    <div class="modal-content">
+        <div class="modal-header">编辑主播信息</div>
+        <div id="edit-alert"></div>
+        <form id="edit-form">
+            <div>
+                <label for="edit-anchor">主播昵称</label>
+                <input id="edit-anchor" type="text" required>
+            </div>
+            <div>
+                <label for="edit-quality">录制画质</label>
+                <select id="edit-quality">
+                    <option value="原画">原画</option>
+                    <option value="蓝光">蓝光</option>
+                    <option value="超清">超清</option>
+                    <option value="高清">高清</option>
+                    <option value="标清">标清</option>
+                    <option value="流畅">流畅</option>
+                </select>
+            </div>
+            <input type="hidden" id="edit-url">
+            <div class="modal-footer">
+                <button type="button" id="cancel-edit-btn" style="background:var(--muted);">取消</button>
+                <button type="submit">保存</button>
+            </div>
+        </form>
+    </div>
+</div>
+
 <script>
     const liveContainer = document.getElementById('live-container');
     const roomsContainer = document.getElementById('rooms-container');
     const configContainer = document.getElementById('config-container');
     const statusLabel = document.getElementById('runtime-status');
     const formAlert = document.getElementById('form-alert');
+    const editModal = document.getElementById('edit-modal');
+    const editAlert = document.getElementById('edit-alert');
+
+    let batchMode = false;
+    let selectedRooms = new Set();
 
     async function fetchJSON(path, options = {}) {
         const response = await fetch(path, options);
@@ -268,17 +390,27 @@
         }
         const rows = rooms.map(room => `
             <tr>
+                ${batchMode ? `<td><input type="checkbox" class="checkbox room-checkbox" data-url="${room.url}"></td>` : ''}
                 <td>${room.anchor || '未命名'}</td>
                 <td>${room.quality}</td>
                 <td>${room.commented ? '<span class="pill">已暂停</span>' : '<span class="pill" style="background:rgba(74,222,128,0.15);color:var(--success);">监控中</span>'}</td>
                 <td><a href="${room.url}" target="_blank" style="color:var(--accent);">打开</a></td>
-                <td><button class="btn-delete" data-url="${room.url}" data-anchor="${room.anchor || '未命名'}">删除</button></td>
+                <td>
+                    <div class="action-buttons">
+                        <button class="btn-toggle" data-url="${room.url}" data-anchor="${room.anchor || '未命名'}" data-commented="${room.commented}">
+                            ${room.commented ? '恢复' : '暂停'}
+                        </button>
+                        <button class="btn-edit" data-url="${room.url}" data-anchor="${room.anchor || '未命名'}" data-quality="${room.quality}">编辑</button>
+                        <button class="btn-delete" data-url="${room.url}" data-anchor="${room.anchor || '未命名'}">删除</button>
+                    </div>
+                </td>
             </tr>
         `).join('');
         roomsContainer.innerHTML = `
             <table>
                 <thead>
                     <tr>
+                        ${batchMode ? '<th style="width:40px;"></th>' : ''}
                         <th>主播</th>
                         <th>画质</th>
                         <th>状态</th>
@@ -290,10 +422,11 @@
             </table>
         `;
 
-        // 为所有删除按钮添加事件监听
-        document.querySelectorAll('.btn-delete').forEach(btn => {
-            btn.addEventListener('click', handleDelete);
-        });
+        // 添加事件监听
+        document.querySelectorAll('.btn-delete').forEach(btn => btn.addEventListener('click', handleDelete));
+        document.querySelectorAll('.btn-toggle').forEach(btn => btn.addEventListener('click', handleToggle));
+        document.querySelectorAll('.btn-edit').forEach(btn => btn.addEventListener('click', handleEdit));
+        document.querySelectorAll('.room-checkbox').forEach(cb => cb.addEventListener('change', updateSelectedCount));
     }
 
     function renderConfig(config) {
@@ -375,6 +508,108 @@
         }
     }
 
+    async function handleToggle(event) {
+        const btn = event.target;
+        const url = btn.dataset.url;
+        const anchor = btn.dataset.anchor;
+        const isCommented = btn.dataset.commented === 'true';
+        const action = isCommented ? '恢复' : '暂停';
+
+        try {
+            btn.disabled = true;
+            btn.textContent = `${action}中...`;
+
+            const result = await fetchJSON('/api/rooms/toggle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url: url })
+            });
+
+            setAlert(`已${action}主播"${anchor}"的监控 ✅`);
+            await refreshAll();
+        } catch (error) {
+            setAlert(`${action}失败: ${error.message}`, 'error');
+            btn.disabled = false;
+            btn.textContent = isCommented ? '恢复' : '暂停';
+        }
+    }
+
+    function handleEdit(event) {
+        const btn = event.target;
+        const url = btn.dataset.url;
+        const anchor = btn.dataset.anchor;
+        const quality = btn.dataset.quality;
+
+        document.getElementById('edit-url').value = url;
+        document.getElementById('edit-anchor').value = anchor;
+        document.getElementById('edit-quality').value = quality;
+        editAlert.innerHTML = '';
+        editModal.classList.add('show');
+    }
+
+    function updateSelectedCount() {
+        selectedRooms.clear();
+        document.querySelectorAll('.room-checkbox:checked').forEach(cb => {
+            selectedRooms.add(cb.dataset.url);
+        });
+        const count = selectedRooms.size;
+        document.getElementById('selected-count').textContent = count > 0 ? `已选择 ${count} 个` : '';
+    }
+
+    function toggleBatchMode() {
+        batchMode = !batchMode;
+        selectedRooms.clear();
+        document.getElementById('batch-delete-btn').style.display = batchMode ? 'inline-block' : 'none';
+        document.getElementById('select-all-btn').style.display = batchMode ? 'inline-block' : 'none';
+        document.getElementById('toggle-select-btn').textContent = batchMode ? '取消批量' : '批量操作';
+        document.getElementById('selected-count').textContent = '';
+        refreshAll();
+    }
+
+    function selectAll() {
+        const checkboxes = document.querySelectorAll('.room-checkbox');
+        const allChecked = Array.from(checkboxes).every(cb => cb.checked);
+        checkboxes.forEach(cb => cb.checked = !allChecked);
+        document.getElementById('select-all-btn').textContent = allChecked ? '全选' : '取消全选';
+        updateSelectedCount();
+    }
+
+    async function batchDelete() {
+        if (selectedRooms.size === 0) {
+            setAlert('请先选择要删除的直播间', 'error');
+            return;
+        }
+
+        if (!confirm(`确定要删除选中的 ${selectedRooms.size} 个直播间吗？`)) {
+            return;
+        }
+
+        try {
+            const btn = document.getElementById('batch-delete-btn');
+            btn.disabled = true;
+            btn.textContent = '删除中...';
+
+            await fetchJSON('/api/rooms/batch', {
+                method: 'DELETE',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ urls: Array.from(selectedRooms) })
+            });
+
+            setAlert(`已批量删除 ${selectedRooms.size} 个直播间 ✅`);
+            selectedRooms.clear();
+            batchMode = false;
+            document.getElementById('batch-delete-btn').style.display = 'none';
+            document.getElementById('select-all-btn').style.display = 'none';
+            document.getElementById('toggle-select-btn').textContent = '批量操作';
+            await refreshAll();
+        } catch (error) {
+            setAlert(`批量删除失败: ${error.message}`, 'error');
+            const btn = document.getElementById('batch-delete-btn');
+            btn.disabled = false;
+            btn.textContent = '批量删除';
+        }
+    }
+
     document.getElementById('room-form').addEventListener('submit', async (event) => {
         event.preventDefault();
         const payload = {
@@ -396,7 +631,42 @@
         }
     });
 
+    document.getElementById('edit-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const url = document.getElementById('edit-url').value;
+        const anchor = document.getElementById('edit-anchor').value.trim();
+        const quality = document.getElementById('edit-quality').value;
+
+        try {
+            await fetchJSON('/api/rooms/update', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url, anchor, quality })
+            });
+            editAlert.innerHTML = '<div class="alert success">更新成功 ✅</div>';
+            setTimeout(() => {
+                editModal.classList.remove('show');
+                refreshAll();
+            }, 1000);
+        } catch (error) {
+            editAlert.innerHTML = `<div class="alert error">更新失败: ${error.message}</div>`;
+        }
+    });
+
+    document.getElementById('cancel-edit-btn').addEventListener('click', () => {
+        editModal.classList.remove('show');
+    });
+
+    editModal.addEventListener('click', (e) => {
+        if (e.target === editModal) {
+            editModal.classList.remove('show');
+        }
+    });
+
     document.getElementById('refresh-button').addEventListener('click', refreshAll);
+    document.getElementById('toggle-select-btn').addEventListener('click', toggleBatchMode);
+    document.getElementById('select-all-btn').addEventListener('click', selectAll);
+    document.getElementById('batch-delete-btn').addEventListener('click', batchDelete);
 
     refreshAll();
     setInterval(refreshAll, 10000);

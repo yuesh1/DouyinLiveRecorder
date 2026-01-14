@@ -134,6 +134,133 @@ class DashboardState:
             "deleted": True
         }
 
+    def batch_delete_rooms(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """批量删除直播间"""
+        urls = payload.get("urls", [])
+
+        if not urls or not isinstance(urls, list):
+            raise ValueError("urls参数必须是非空数组")
+
+        rooms = self.list_rooms()
+        url_set = set(urls)
+        rooms_to_delete = [room for room in rooms if room["url"] in url_set]
+
+        if not rooms_to_delete:
+            raise ValueError("未找到任何匹配的直播间")
+
+        # 获取要删除的行号（降序排列，从后往前删除）
+        line_indices = sorted([room["line"] - 1 for room in rooms_to_delete], reverse=True)
+
+        with self.url_file_lock:
+            with open(self.url_config_path, 'r', encoding=self.encoding, errors='ignore') as file:
+                lines = file.readlines()
+
+            # 从后往前删除，避免索引错乱
+            for line_index in line_indices:
+                if 0 <= line_index < len(lines):
+                    lines.pop(line_index)
+
+            # 写回文件
+            with open(self.url_config_path, 'w', encoding=self.encoding) as file:
+                file.writelines(lines)
+
+        return {
+            "deleted_count": len(rooms_to_delete),
+            "deleted_rooms": [{"url": r["url"], "anchor": r.get("anchor", "")} for r in rooms_to_delete]
+        }
+
+    def toggle_room_status(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """切换直播间监控状态（暂停/恢复）"""
+        url = (payload.get("url") or "").strip()
+
+        if not url:
+            raise ValueError("直播间地址不能为空")
+
+        rooms = self.list_rooms()
+        target_room = None
+
+        for room in rooms:
+            if room["url"] == url:
+                target_room = room
+                break
+
+        if not target_room:
+            raise ValueError("未找到该直播间")
+
+        with self.url_file_lock:
+            with open(self.url_config_path, 'r', encoding=self.encoding, errors='ignore') as file:
+                lines = file.readlines()
+
+            line_index = target_room["line"] - 1
+            if 0 <= line_index < len(lines):
+                line = lines[line_index]
+                # 切换注释状态
+                if target_room["commented"]:
+                    # 当前是暂停状态，恢复监控（移除#）
+                    lines[line_index] = line.lstrip('#')
+                    new_status = "active"
+                else:
+                    # 当前是监控状态，暂停监控（添加#）
+                    lines[line_index] = '#' + line
+                    new_status = "paused"
+
+            # 写回文件
+            with open(self.url_config_path, 'w', encoding=self.encoding) as file:
+                file.writelines(lines)
+
+        return {
+            "url": url,
+            "anchor": target_room.get("anchor", ""),
+            "status": new_status,
+            "commented": (new_status == "paused")
+        }
+
+    def update_room(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """更新直播间信息"""
+        url = (payload.get("url") or "").strip()
+        new_anchor = (payload.get("anchor") or "").strip()
+        new_quality = (payload.get("quality") or "").strip()
+
+        if not url:
+            raise ValueError("直播间地址不能为空")
+
+        rooms = self.list_rooms()
+        target_room = None
+
+        for room in rooms:
+            if room["url"] == url:
+                target_room = room
+                break
+
+        if not target_room:
+            raise ValueError("未找到该直播间")
+
+        # 使用原值或新值
+        final_anchor = new_anchor or target_room.get("anchor", "未命名主播")
+        final_quality = new_quality if new_quality in QUALITY_CHOICES else target_room.get("quality", "原画")
+
+        with self.url_file_lock:
+            with open(self.url_config_path, 'r', encoding=self.encoding, errors='ignore') as file:
+                lines = file.readlines()
+
+            line_index = target_room["line"] - 1
+            if 0 <= line_index < len(lines):
+                # 重新构造该行
+                prefix = '#' if target_room["commented"] else ''
+                new_line = f"{prefix}{final_quality},{url},主播: {final_anchor}\n"
+                lines[line_index] = new_line
+
+            # 写回文件
+            with open(self.url_config_path, 'w', encoding=self.encoding) as file:
+                file.writelines(lines)
+
+        return {
+            "url": url,
+            "anchor": final_anchor,
+            "quality": final_quality,
+            "updated": True
+        }
+
     def list_live_rooms(self) -> List[Dict[str, Any]]:
         now = datetime.datetime.now()
         with self.recording_lock:
@@ -243,34 +370,59 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        body = self.rfile.read(length) if length else b"{}"
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except json.JSONDecodeError:
+            return self._json_response({"error": "JSON格式错误"}, status=400)
+
         if parsed.path == "/api/rooms":
-            length = int(self.headers.get("Content-Length", 0) or 0)
-            body = self.rfile.read(length) if length else b"{}"
-            try:
-                payload = json.loads(body.decode("utf-8"))
-            except json.JSONDecodeError:
-                return self._json_response({"error": "JSON格式错误"}, status=400)
             try:
                 room = self.state.add_room(payload)
             except ValueError as exc:
                 return self._json_response({"error": str(exc)}, status=400)
             return self._json_response({"room": room})
+
+        if parsed.path == "/api/rooms/toggle":
+            try:
+                result = self.state.toggle_room_status(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response({"result": result})
+
+        if parsed.path == "/api/rooms/update":
+            try:
+                result = self.state.update_room(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response({"result": result})
+
         return self._json_response({"error": "未知接口"}, status=404)
 
     def do_DELETE(self):
         parsed = urlparse(self.path)
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        body = self.rfile.read(length) if length else b"{}"
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except json.JSONDecodeError:
+            return self._json_response({"error": "JSON格式错误"}, status=400)
+
         if parsed.path == "/api/rooms":
-            length = int(self.headers.get("Content-Length", 0) or 0)
-            body = self.rfile.read(length) if length else b"{}"
-            try:
-                payload = json.loads(body.decode("utf-8"))
-            except json.JSONDecodeError:
-                return self._json_response({"error": "JSON格式错误"}, status=400)
             try:
                 result = self.state.delete_room(payload)
             except ValueError as exc:
                 return self._json_response({"error": str(exc)}, status=400)
             return self._json_response({"result": result})
+
+        if parsed.path == "/api/rooms/batch":
+            try:
+                result = self.state.batch_delete_rooms(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response({"result": result})
+
         return self._json_response({"error": "未知接口"}, status=404)
 
     def log_message(self, format: str, *args):
