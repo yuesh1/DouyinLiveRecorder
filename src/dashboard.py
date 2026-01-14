@@ -96,6 +96,44 @@ class DashboardState:
             "anchor": anchor,
         }
 
+    def delete_room(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """删除指定的直播间"""
+        url = (payload.get("url") or "").strip()
+
+        if not url:
+            raise ValueError("直播间地址不能为空")
+
+        rooms = self.list_rooms()
+        room_to_delete = None
+
+        for room in rooms:
+            if room["url"] == url:
+                room_to_delete = room
+                break
+
+        if not room_to_delete:
+            raise ValueError("未找到该直播间")
+
+        # 读取所有行，过滤掉要删除的行
+        with self.url_file_lock:
+            with open(self.url_config_path, 'r', encoding=self.encoding, errors='ignore') as file:
+                lines = file.readlines()
+
+            # 删除指定行（行号从1开始，列表索引从0开始）
+            line_index = room_to_delete["line"] - 1
+            if 0 <= line_index < len(lines):
+                deleted_line = lines.pop(line_index)
+
+            # 写回文件
+            with open(self.url_config_path, 'w', encoding=self.encoding) as file:
+                file.writelines(lines)
+
+        return {
+            "url": url,
+            "anchor": room_to_delete.get("anchor", ""),
+            "deleted": True
+        }
+
     def list_live_rooms(self) -> List[Dict[str, Any]]:
         now = datetime.datetime.now()
         with self.recording_lock:
@@ -217,6 +255,22 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
             except ValueError as exc:
                 return self._json_response({"error": str(exc)}, status=400)
             return self._json_response({"room": room})
+        return self._json_response({"error": "未知接口"}, status=404)
+
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/rooms":
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            body = self.rfile.read(length) if length else b"{}"
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except json.JSONDecodeError:
+                return self._json_response({"error": "JSON格式错误"}, status=400)
+            try:
+                result = self.state.delete_room(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response({"result": result})
         return self._json_response({"error": "未知接口"}, status=404)
 
     def log_message(self, format: str, *args):

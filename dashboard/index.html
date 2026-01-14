@@ -105,6 +105,17 @@
         button:hover {
             opacity: 0.9;
         }
+        .btn-delete {
+            background: var(--error);
+            color: white;
+            padding: 4px 12px;
+            border-radius: 6px;
+            font-size: 0.85rem;
+            width: auto;
+        }
+        .btn-delete:hover {
+            opacity: 0.8;
+        }
         .grid {
             display: grid;
             gap: 18px;
@@ -261,6 +272,7 @@
                 <td>${room.quality}</td>
                 <td>${room.commented ? '<span class="pill">已暂停</span>' : '<span class="pill" style="background:rgba(74,222,128,0.15);color:var(--success);">监控中</span>'}</td>
                 <td><a href="${room.url}" target="_blank" style="color:var(--accent);">打开</a></td>
+                <td><button class="btn-delete" data-url="${room.url}" data-anchor="${room.anchor || '未命名'}">删除</button></td>
             </tr>
         `).join('');
         roomsContainer.innerHTML = `
@@ -271,11 +283,17 @@
                         <th>画质</th>
                         <th>状态</th>
                         <th>链接</th>
+                        <th>操作</th>
                     </tr>
                 </thead>
                 <tbody>${rows}</tbody>
             </table>
         `;
+
+        // 为所有删除按钮添加事件监听
+        document.querySelectorAll('.btn-delete').forEach(btn => {
+            btn.addEventListener('click', handleDelete);
+        });
     }
 
     function renderConfig(config) {
@@ -326,6 +344,34 @@
         } catch (error) {
             console.error(error);
             statusLabel.textContent = '加载失败，请检查服务是否运行';
+        }
+    }
+
+    async function handleDelete(event) {
+        const btn = event.target;
+        const url = btn.dataset.url;
+        const anchor = btn.dataset.anchor;
+
+        if (!confirm(`确定要删除主播"${anchor}"的监控吗？\n\n直播间地址: ${url}`)) {
+            return;
+        }
+
+        try {
+            btn.disabled = true;
+            btn.textContent = '删除中...';
+
+            await fetchJSON('/api/rooms', {
+                method: 'DELETE',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url: url })
+            });
+
+            setAlert(`已删除主播"${anchor}"的监控 ✅`);
+            await refreshAll();
+        } catch (error) {
+            setAlert(`删除失败: ${error.message}`, 'error');
+            btn.disabled = false;
+            btn.textContent = '删除';
         }
     }
 
