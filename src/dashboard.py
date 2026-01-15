@@ -4,6 +4,7 @@ from __future__ import annotations
 import configparser
 import datetime
 import json
+import os
 import re
 import threading
 from dataclasses import dataclass
@@ -12,7 +13,7 @@ from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
 from socketserver import ThreadingMixIn, TCPServer
 from typing import Any, Callable, Dict, List, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote
 
 
 QUALITY_CHOICES = ("原画", "蓝光", "超清", "高清", "标清", "流畅")
@@ -32,6 +33,7 @@ class DashboardState:
     monitoring_getter: Callable[[], int]
     default_quality_getter: Callable[[], str]
     logger: Any
+    download_dir: str = None  # 添加下载目录路径
 
     def read_config(self) -> Dict[str, Dict[str, str]]:
         parser = configparser.RawConfigParser()
@@ -288,6 +290,63 @@ class DashboardState:
         live_rooms.sort(key=lambda item: item["record_name"])
         return live_rooms
 
+    def list_recordings(self) -> List[Dict[str, Any]]:
+        """列出所有录制的视频文件"""
+        if not self.download_dir or not os.path.exists(self.download_dir):
+            return []
+
+        recordings = []
+        video_extensions = ('.ts', '.mp4', '.flv', '.mkv', '.m4a', '.mp3')
+
+        try:
+            # 遍历下载目录
+            for root, dirs, files in os.walk(self.download_dir):
+                for filename in files:
+                    if filename.lower().endswith(video_extensions):
+                        filepath = os.path.join(root, filename)
+                        rel_path = os.path.relpath(filepath, self.download_dir)
+
+                        try:
+                            stat = os.stat(filepath)
+                            file_size = stat.st_size
+                            modified_time = datetime.datetime.fromtimestamp(stat.st_mtime)
+
+                            # 解析文件名获取信息
+                            # 格式: 主播名_日期_时间_序号.扩展名
+                            parts = filename.rsplit('.', 1)
+                            name_without_ext = parts[0] if len(parts) > 0 else filename
+                            extension = parts[1] if len(parts) > 1 else ''
+
+                            # 提取主播名和平台
+                            path_parts = rel_path.split(os.sep)
+                            platform = path_parts[0] if len(path_parts) > 0 else "未知"
+                            anchor = path_parts[1] if len(path_parts) > 1 else "未知"
+
+                            recordings.append({
+                                "filename": filename,
+                                "path": rel_path.replace(os.sep, '/'),  # 统一使用 / 分隔符
+                                "size": file_size,
+                                "size_mb": round(file_size / 1024 / 1024, 2),
+                                "modified": modified_time.isoformat(),
+                                "extension": extension,
+                                "platform": platform,
+                                "anchor": anchor,
+                            })
+                        except (OSError, IOError) as e:
+                            if self.logger:
+                                self.logger.warning(f"无法读取文件信息: {filepath}, 错误: {e}")
+                            continue
+
+            # 按修改时间降序排序（最新的在前）
+            recordings.sort(key=lambda x: x["modified"], reverse=True)
+
+        except Exception as e:
+            if self.logger:
+                self.logger.error(f"列出录制文件时出错: {e}")
+            return []
+
+        return recordings
+
     def _parse_room_line(self, line: str) -> Tuple[str, str, str]:
         default_quality = self.default_quality_getter() or "原画"
         anchor = ""
@@ -355,6 +414,8 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+
+        # API 路由
         if parsed.path == "/api/config":
             return self._json_response({"config": self.state.read_config()})
         if parsed.path == "/api/rooms":
@@ -366,6 +427,14 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 "monitoring": self.state.monitoring_getter(),
                 "timestamp": datetime.datetime.now().isoformat()
             })
+        if parsed.path == "/api/recordings":
+            return self._json_response({"recordings": self.state.list_recordings()})
+
+        # 视频文件服务
+        if parsed.path.startswith("/api/video/"):
+            video_path = unquote(parsed.path[11:])  # 移除 /api/video/ 前缀
+            return self._serve_video(video_path)
+
         return super().do_GET()
 
     def do_POST(self):
@@ -442,6 +511,97 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _serve_video(self, video_path: str):
+        """提供视频文件流服务，支持范围请求"""
+        if not self.state.download_dir:
+            self.send_error(404, "Download directory not configured")
+            return
+
+        # 安全检查：防止目录遍历攻击
+        safe_path = os.path.normpath(video_path).lstrip(os.sep + os.altsep if os.altsep else os.sep)
+        full_path = os.path.join(self.state.download_dir, safe_path)
+
+        # 确保文件在下载目录内
+        if not full_path.startswith(self.state.download_dir):
+            self.send_error(403, "Access denied")
+            return
+
+        if not os.path.isfile(full_path):
+            self.send_error(404, "File not found")
+            return
+
+        try:
+            file_size = os.path.getsize(full_path)
+
+            # 获取文件的 MIME 类型
+            extension = os.path.splitext(full_path)[1].lower()
+            content_type_map = {
+                '.ts': 'video/mp2t',
+                '.mp4': 'video/mp4',
+                '.flv': 'video/x-flv',
+                '.mkv': 'video/x-matroska',
+                '.m4a': 'audio/mp4',
+                '.mp3': 'audio/mpeg',
+            }
+            content_type = content_type_map.get(extension, 'application/octet-stream')
+
+            # 处理范围请求（支持视频拖动）
+            range_header = self.headers.get('Range')
+            if range_header:
+                # 解析范围请求
+                range_match = re.match(r'bytes=(\d+)-(\d*)', range_header)
+                if range_match:
+                    start = int(range_match.group(1))
+                    end = int(range_match.group(2)) if range_match.group(2) else file_size - 1
+
+                    if start >= file_size:
+                        self.send_error(416, "Requested Range Not Satisfiable")
+                        return
+
+                    end = min(end, file_size - 1)
+                    length = end - start + 1
+
+                    self.send_response(206)  # Partial Content
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(length))
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+
+                    # 发送部分文件内容
+                    with open(full_path, 'rb') as f:
+                        f.seek(start)
+                        remaining = length
+                        while remaining > 0:
+                            chunk_size = min(8192, remaining)
+                            chunk = f.read(chunk_size)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            remaining -= len(chunk)
+                else:
+                    self.send_error(400, "Invalid Range header")
+            else:
+                # 完整文件响应
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(file_size))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+
+                # 发送完整文件
+                with open(full_path, 'rb') as f:
+                    while True:
+                        chunk = f.read(8192)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+
+        except (IOError, OSError) as e:
+            if self.state.logger:
+                self.state.logger.error(f"提供视频文件时出错: {full_path}, 错误: {e}")
+            self.send_error(500, "Internal server error")
 
 
 class DashboardServer:

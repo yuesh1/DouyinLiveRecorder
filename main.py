@@ -2163,6 +2163,7 @@ while True:
                 monitoring_getter=lambda: monitoring,
                 default_quality_getter=lambda: video_record_quality,
                 logger=logger,
+                download_dir=record_root_dir,  # 添加下载目录路径
             )
             dashboard_server = DashboardServer(dashboard_state, web_console_host, web_console_port, static_dir)
             dashboard_server.start()

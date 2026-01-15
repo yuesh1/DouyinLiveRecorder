@@ -236,6 +236,67 @@
         }
         .alert.success { background: rgba(74, 222, 128, 0.15); color: var(--success); }
         .alert.error { background: rgba(251, 113, 133, 0.15); color: var(--error); }
+
+        /* 标签页样式 */
+        .tabs {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 18px;
+            border-bottom: 2px solid rgba(148, 163, 184, 0.2);
+        }
+        .tab {
+            padding: 12px 24px;
+            cursor: pointer;
+            background: transparent;
+            border: none;
+            border-bottom: 2px solid transparent;
+            color: var(--muted);
+            font-weight: 500;
+            transition: all 0.3s;
+            margin-bottom: -2px;
+        }
+        .tab:hover {
+            color: var(--text);
+            opacity: 1;
+        }
+        .tab.active {
+            color: var(--accent);
+            border-bottom-color: var(--accent);
+        }
+        .tab-content {
+            display: none;
+        }
+        .tab-content.active {
+            display: block;
+        }
+
+        /* 视频播放器样式 */
+        .video-player-modal {
+            max-width: 90vw;
+            width: 1200px;
+        }
+        .video-player-modal video {
+            width: 100%;
+            max-height: 70vh;
+            background: #000;
+            border-radius: 8px;
+        }
+        .btn-play {
+            background: #10b981;
+            color: white;
+            padding: 4px 12px;
+            border-radius: 6px;
+            font-size: 0.85rem;
+            width: auto;
+            margin-right: 4px;
+        }
+        .btn-play:hover {
+            opacity: 0.8;
+        }
+        .file-size {
+            color: var(--muted);
+            font-size: 0.85rem;
+        }
     </style>
 </head>
 <body>
@@ -247,6 +308,14 @@
     <button id="refresh-button" style="width:auto;padding:8px 16px;">立即刷新</button>
 </header>
 <main>
+    <!-- 标签页导航 -->
+    <div class="tabs">
+        <button class="tab active" data-tab="monitor">实时监控</button>
+        <button class="tab" data-tab="recordings">录制历史</button>
+    </div>
+
+    <!-- 实时监控标签页 -->
+    <div id="tab-monitor" class="tab-content active">
     <section>
         <h2>实时监控</h2>
         <div id="live-container">
@@ -299,6 +368,20 @@
             <p>正在加载配置...</p>
         </div>
     </section>
+    </div>
+
+    <!-- 录制历史标签页 -->
+    <div id="tab-recordings" class="tab-content">
+        <section>
+            <h2>录制历史</h2>
+            <div class="toolbar">
+                <span id="recordings-count" style="color:var(--muted);font-size:0.9rem;"></span>
+            </div>
+            <div id="recordings-container">
+                <p>正在加载...</p>
+            </div>
+        </section>
+    </div>
 </main>
 
 <!-- 编辑模态框 -->
@@ -331,17 +414,32 @@
     </div>
 </div>
 
+<!-- 视频播放器模态框 -->
+<div id="player-modal" class="modal">
+    <div class="modal-content video-player-modal">
+        <div class="modal-header" id="player-title">视频播放</div>
+        <video id="video-player" controls></video>
+        <div class="modal-footer">
+            <button type="button" id="close-player-btn" style="background:var(--muted);">关闭</button>
+        </div>
+    </div>
+</div>
+
 <script>
     const liveContainer = document.getElementById('live-container');
     const roomsContainer = document.getElementById('rooms-container');
     const configContainer = document.getElementById('config-container');
+    const recordingsContainer = document.getElementById('recordings-container');
     const statusLabel = document.getElementById('runtime-status');
     const formAlert = document.getElementById('form-alert');
     const editModal = document.getElementById('edit-modal');
     const editAlert = document.getElementById('edit-alert');
+    const playerModal = document.getElementById('player-modal');
+    const videoPlayer = document.getElementById('video-player');
 
     let batchMode = false;
     let selectedRooms = new Set();
+    let currentTab = 'monitor';
 
     async function fetchJSON(path, options = {}) {
         const response = await fetch(path, options);
@@ -442,6 +540,102 @@
             `;
         }).join('');
         configContainer.innerHTML = sections || '<p>未读取到配置内容。</p>';
+    }
+
+    function renderRecordings(recordings) {
+        if (!recordings.length) {
+            recordingsContainer.innerHTML = '<p>暂无录制历史。</p>';
+            document.getElementById('recordings-count').textContent = '';
+            return;
+        }
+
+        const rows = recordings.map(rec => `
+            <tr>
+                <td>
+                    <div>${rec.anchor}</div>
+                    <div class="muted">${rec.platform}</div>
+                </td>
+                <td>
+                    <div>${rec.filename}</div>
+                    <div class="file-size">${rec.size_mb} MB</div>
+                </td>
+                <td>${new Date(rec.modified).toLocaleString('zh-CN')}</td>
+                <td>
+                    <div class="action-buttons">
+                        <button class="btn-play" data-path="${rec.path}" data-filename="${rec.filename}">▶ 播放</button>
+                    </div>
+                </td>
+            </tr>
+        `).join('');
+
+        recordingsContainer.innerHTML = `
+            <table>
+                <thead>
+                    <tr>
+                        <th>主播</th>
+                        <th>文件名</th>
+                        <th>录制时间</th>
+                        <th>操作</th>
+                    </tr>
+                </thead>
+                <tbody>${rows}</tbody>
+            </table>
+        `;
+
+        document.getElementById('recordings-count').textContent = `共 ${recordings.length} 个录制文件`;
+
+        // 添加播放按钮事件
+        document.querySelectorAll('.btn-play').forEach(btn => {
+            btn.addEventListener('click', handlePlay);
+        });
+    }
+
+    function handlePlay(event) {
+        const btn = event.target;
+        const path = btn.dataset.path;
+        const filename = btn.dataset.filename;
+
+        document.getElementById('player-title').textContent = filename;
+        videoPlayer.src = `/api/video/${encodeURIComponent(path)}`;
+        playerModal.classList.add('show');
+        videoPlayer.play().catch(err => {
+            console.error('播放失败:', err);
+            alert('视频播放失败，请检查文件格式或网络连接');
+        });
+    }
+
+    function switchTab(tabName) {
+        currentTab = tabName;
+
+        // 更新标签页按钮状态
+        document.querySelectorAll('.tab').forEach(tab => {
+            if (tab.dataset.tab === tabName) {
+                tab.classList.add('active');
+            } else {
+                tab.classList.remove('active');
+            }
+        });
+
+        // 更新标签页内容显示
+        document.querySelectorAll('.tab-content').forEach(content => {
+            content.classList.remove('active');
+        });
+        document.getElementById(`tab-${tabName}`).classList.add('active');
+
+        // 加载对应标签页的数据
+        if (tabName === 'recordings') {
+            loadRecordings();
+        }
+    }
+
+    async function loadRecordings() {
+        try {
+            const data = await fetchJSON('/api/recordings');
+            renderRecordings(data.recordings || []);
+        } catch (error) {
+            console.error('加载录制历史失败:', error);
+            recordingsContainer.innerHTML = '<p>加载失败，请稍后重试</p>';
+        }
     }
 
     function setAlert(message, type = 'success') {
@@ -663,13 +857,38 @@
         }
     });
 
+    document.getElementById('close-player-btn').addEventListener('click', () => {
+        videoPlayer.pause();
+        videoPlayer.src = '';
+        playerModal.classList.remove('show');
+    });
+
+    playerModal.addEventListener('click', (e) => {
+        if (e.target === playerModal) {
+            videoPlayer.pause();
+            videoPlayer.src = '';
+            playerModal.classList.remove('show');
+        }
+    });
+
+    // 标签页切换
+    document.querySelectorAll('.tab').forEach(tab => {
+        tab.addEventListener('click', () => {
+            switchTab(tab.dataset.tab);
+        });
+    });
+
     document.getElementById('refresh-button').addEventListener('click', refreshAll);
     document.getElementById('toggle-select-btn').addEventListener('click', toggleBatchMode);
     document.getElementById('select-all-btn').addEventListener('click', selectAll);
     document.getElementById('batch-delete-btn').addEventListener('click', batchDelete);
 
     refreshAll();
-    setInterval(refreshAll, 10000);
+    setInterval(() => {
+        if (currentTab === 'monitor') {
+            refreshAll();
+        }
+    }, 10000);
 </script>
 </body>
 </html>
