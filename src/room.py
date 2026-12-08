@@ -26,13 +26,11 @@ HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Linux; Android 11; SAMSUNG SM-G973U) AppleWebKit/537.36 (KHTML, like Gecko) '
                   'SamsungBrowser/14.2 Chrome/87.0.4280.141 Mobile Safari/537.36',
     'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-    'Cookie': ''
 }
 
 HEADERS_PC = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
                       'Chrome/121.0.0.0 Safari/537.36 Edg/121.0.0.0',
-        'Cookie': ''
     }
 
 
@@ -85,7 +83,6 @@ async def get_unique_id(url: str, proxy_addr: str | None = None, headers: dict |
             if 'reflow/' in str(redirect_url):
                 raise UnsupportedUrlError("Unsupported URL")
             sec_user_id = redirect_url.split('?')[0].rsplit('/', maxsplit=1)[1]
-            headers['Cookie'] = ('')
             user_page_response = await client.get(f'https://www.iesdouyin.com/share/user/{sec_user_id}',
                                                 headers=headers, follow_redirects=True)
             matches = re.findall(r'unique_id":"(.*?)","verification_type', user_page_response.text)
@@ -114,7 +111,6 @@ async def get_live_room_id(room_id: str, sec_user_id: str, proxy_addr: str | Non
             "room_id": room_id,
             "sec_user_id": sec_user_id,
             "app_id": "1128",
-            "msToken": '',
         }
 
     api = f'https://webcast.amemv.com/webcast/room/reflow/info/?{urllib.parse.urlencode(params)}'

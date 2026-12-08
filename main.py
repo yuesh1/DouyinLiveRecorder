@@ -33,6 +33,7 @@ import requests
 import httpx
 from src import spider, stream
 from src.dashboard import DashboardServer, DashboardState
+from src.nas_recording import finalize_native_recording
 from src.proxy import ProxyDetector
 from src.utils import logger
 from src import utils
@@ -54,6 +55,10 @@ recording_lock = threading.Lock()
 recording_sessions_lock = threading.Lock()
 recording_sessions: dict[str, dict[str, Any]] = {}
 dashboard_server: DashboardServer | None = None
+nas_archive = None
+wx_recorder = None
+nas_settings = None
+nas_restart_at: float | None = None
 error_count = 0
 pre_max_request = 10
 max_request_lock = threading.Lock()
@@ -104,12 +109,15 @@ webdav_settings = {
 }
 
 
-def mark_recording_start(record_name: str, session_info: dict[str, Any] | None = None) -> None:
+def mark_recording_start(record_name: str, session_info: dict[str, Any] | None = None) -> bool:
     with recording_lock:
+        if nas_restart_at is not None:
+            return False
         recording.add(record_name)
     if session_info:
         with recording_sessions_lock:
             recording_sessions[record_name] = session_info
+    return True
 
 
 def mark_recording_stop(record_name: str) -> None:
@@ -132,6 +140,26 @@ def snapshot_recordings() -> list[str]:
 def has_recording_tasks() -> bool:
     with recording_lock:
         return bool(recording)
+
+
+def apply_nas_settings() -> None:
+    def schedule_restart(settings: dict) -> None:
+        global nas_restart_at
+        directory = nas_archive.ready_dir / settings['output_folder']
+        if not directory.resolve().is_relative_to(nas_archive.ready_dir.resolve()) or (
+            directory.exists() and not directory.is_dir()
+        ):
+            raise ValueError('成品目录必须是 ready 下的有效目录。')
+        with recording_lock:
+            if recording:
+                raise RuntimeError('正在录制，请等当前录制结束后再应用设置。')
+            if nas_archive.upload_enabled and nas_archive.status()['pending_count']:
+                raise RuntimeError('仍有上传任务，请等任务结束后再应用设置。')
+            if wx_recorder:
+                wx_recorder.prepare_restart()
+            nas_restart_at = time.monotonic() + 1
+
+    nas_settings.prepare_apply(schedule_restart)
 
 
 def signal_handler(_signal, _frame):
@@ -630,16 +658,32 @@ def direct_download_stream(source_url: str, save_path: str, record_name: str, li
                         f.write(chunk)
                         downloaded += len(chunk)
                 print()
-                schedule_webdav_upload(save_path)
-                return True
+        with recording_sessions_lock:
+            session = recording_sessions.get(record_name, {})
+        if session.get('nas_platform'):
+            finish_nas_recording(save_path, session)
+        else:
+            schedule_webdav_upload(save_path)
+        return True
     except Exception as e:
         logger.error(f"FLV下载错误: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
         return False
 
 
+def finish_nas_recording(output: str, session: dict[str, Any], *, convert: bool = False) -> None:
+    finalize_native_recording(
+        nas_archive, output, session['nas_platform'], session['anchor_name'],
+        to_mp4=convert and converts_to_mp4, to_h264=converts_to_h264,
+        delete_original=delete_origin_file, logger=logger,
+    )
+
+
 def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, save_type: str,
                      script_command: str | None = None) -> bool:
     save_file_path = ffmpeg_command[-1]
+    with recording_sessions_lock:
+        session = recording_sessions.get(record_name, {})
+    nas_recording = bool(session.get('nas_platform'))
     process = subprocess.Popen(
         ffmpeg_command, stdin=subprocess.PIPE, stderr=subprocess.STDOUT, startupinfo=get_startup_info(os_type)
     )
@@ -656,7 +700,8 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
     while process.poll() is None:
         if record_url in url_comments or exit_recording:
             color_obj.print_colored(f"[{record_name}]录制时已被注释,本条线程将会退出", color_obj.YELLOW)
-            clear_record_info(record_name, record_url)
+            if not nas_recording:
+                clear_record_info(record_name, record_url)
             # process.terminate()
             if os.name == 'nt':
                 if process.stdin:
@@ -665,13 +710,17 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
             else:
                 process.send_signal(signal.SIGINT)
             process.wait()
+            if nas_recording and process.returncode in (0, 255, -signal.SIGINT):
+                finish_nas_recording(save_file_path, session, convert=True)
+            if nas_recording:
+                clear_record_info(record_name, record_url)
             return True
         time.sleep(1)
 
     return_code = process.returncode
     stop_time = time.strftime('%Y-%m-%d %H:%M:%S')
     if return_code == 0:
-        if converts_to_mp4 and save_type == 'TS':
+        if not nas_recording and converts_to_mp4 and save_type == 'TS':
             if split_video_by_time:
                 file_paths = utils.get_file_paths(os.path.dirname(save_file_path))
                 prefix = os.path.basename(save_file_path).rsplit('_', maxsplit=1)[0]
@@ -706,7 +755,9 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
 
         save_type_upper = (save_type or '').upper()
         upload_original = not (converts_to_mp4 and save_type_upper in {'TS', 'FLV', 'MKV'})
-        if upload_original:
+        if nas_recording:
+            finish_nas_recording(save_file_path, session, convert=True)
+        elif upload_original:
             schedule_webdav_upload(save_file_path)
 
     else:
@@ -1366,6 +1417,9 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                             full_path = f'{full_path}/{live_title}_{anchor_name}'
                                         else:
                                             full_path = f'{full_path}/{now[:10]}_{live_title}'
+                                    if nas_archive:
+                                        nas_platform = {'抖音直播': 'douyin', '快手直播': 'kuaishou'}.get(platform, platform)
+                                        full_path = str(nas_archive.work_dir / 'native' / uuid.uuid4().hex)
                                     if not os.path.exists(full_path):
                                         os.makedirs(full_path)
                                 except Exception as e:
@@ -1435,7 +1489,10 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                     "quality": record_quality_zh,
                                     "title": live_title or ""
                                 }
-                                mark_recording_start(record_name, session_details)
+                                if nas_archive:
+                                    session_details['nas_platform'] = nas_platform
+                                if not mark_recording_start(record_name, session_details):
+                                    return
                                 start_record_time = datetime.datetime.now()
                                 recording_time_list[record_name] = [start_record_time, record_quality_zh]
                                 rec_info = f"\r{anchor_name} 准备开始录制视频: {full_path}"
@@ -1629,7 +1686,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                             error_window.append(1)
 
                                     try:
-                                        if converts_to_mp4:
+                                        if not nas_archive and converts_to_mp4:
                                             seg_file_path = f"{full_path}/{anchor_name}_{title_in_name}{now}_%03d.mp4"
                                             if split_video_by_time:
                                                 segment_video(
@@ -1643,14 +1700,13 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                                     args=(save_file_path, delete_origin_file)
                                                 ).start()
 
-                                        else:
+                                        elif not nas_archive and split_video_by_time:
                                             seg_file_path = f"{full_path}/{anchor_name}_{title_in_name}{now}_%03d.flv"
-                                            if split_video_by_time:
-                                                segment_video(
-                                                    save_file_path, seg_file_path,
-                                                    segment_format='flv', segment_time=split_time,
-                                                    is_original_delete=delete_origin_file
-                                                )
+                                            segment_video(
+                                                save_file_path, seg_file_path,
+                                                segment_format='flv', segment_time=split_time,
+                                                is_original_delete=delete_origin_file
+                                            )
                                     except Exception as e:
                                         logger.error(f"转码失败: {e} ")
 
@@ -1777,7 +1833,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                                 custom_script
                                             )
                                             if comment_end:
-                                                if converts_to_mp4:
+                                                if not nas_archive and converts_to_mp4:
                                                     file_paths = utils.get_file_paths(os.path.dirname(save_file_path))
                                                     prefix = os.path.basename(save_file_path).rsplit('_', maxsplit=1)[0]
                                                     for path in file_paths:
@@ -1821,9 +1877,10 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                                 custom_script
                                             )
                                             if comment_end:
-                                                threading.Thread(
-                                                    target=converts_mp4, args=(save_file_path, delete_origin_file)
-                                                ).start()
+                                                if not nas_archive:
+                                                    threading.Thread(
+                                                        target=converts_mp4, args=(save_file_path, delete_origin_file)
+                                                    ).start()
                                                 return
 
                                         except subprocess.CalledProcessError as e:
@@ -1956,6 +2013,7 @@ if not check_ffmpeg_existence():
 os.makedirs(os.path.dirname(config_file), exist_ok=True)
 t3 = threading.Thread(target=backup_file_start, args=(), daemon=True)
 t3.start()
+Path(url_config_file).touch(exist_ok=True)
 utils.remove_duplicate_lines(url_config_file)
 
 
@@ -2013,7 +2071,43 @@ except URLError:
 except Exception as err:
     print("An unexpected error occurred:", err)
 
+nas_config_path = os.environ.get('NAS_RECORDER_CONFIG')
+if nas_config_path:
+    from src.nas_archive import NasArchive
+    from src.nas_settings import NasSettings
+
+    try:
+        external_sync = os.environ.get('NAS_EXTERNAL_SYNC') == '1'
+        nas_settings = NasSettings(
+            Path(nas_config_path), host_root=os.environ.get('NAS_HOST_RECORDINGS_DIR', ''), external_sync=external_sync,
+        )
+        settings = nas_settings.config
+        rclone_config = settings.get('rclone_config')
+        nas_archive = NasArchive(
+            Path(settings['root']), settings.get('routes', {}),
+            Path(rclone_config) if rclone_config else None,
+            categories=settings.get('categories'),
+            targets=settings.get('targets'),
+            output_folder=settings['output_folder'],
+            upload_enabled=not external_sync,
+        )
+        if settings.get('wechat_url'):
+            from src.wechat_recorder import WechatRecorder
+
+            wx_recorder = WechatRecorder(
+                nas_archive, settings['wechat_url'], settings.get('wechat_poll_seconds', 60), logger=logger,
+            )
+        nas_archive.start()
+        if wx_recorder:
+            wx_recorder.start()
+    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        logger.error(f'无法加载 NAS 配置 {nas_config_path}: {exc}')
+        sys.exit(1)
+
 while True:
+    if nas_restart_at is not None:
+        time.sleep(max(0, nas_restart_at - time.monotonic()))
+        os.execv(sys.executable, [sys.executable, *sys.argv])
 
     try:
         if not os.path.isfile(config_file):
@@ -2025,7 +2119,7 @@ while True:
             with open(url_config_file, 'r', encoding=text_encoding) as file:
                 ini_URL_content = file.read().strip()
 
-        if not ini_URL_content.strip():
+        if not ini_URL_content and not nas_archive:
             input_url = input('请输入要录制的主播直播间网址（尽量使用PC网页端的直播间地址）:\n')
             with open(url_config_file, 'w', encoding=text_encoding) as file:
                 file.write(input_url)
@@ -2109,7 +2203,9 @@ while True:
     twitcasting_username = read_config_value(config, '账号密码', 'twitcasting账号', '')
     twitcasting_password = read_config_value(config, '账号密码', 'twitcasting密码', '')
     popkontv_access_token = read_config_value(config, 'Authorization', 'popkontv_token', '')
-    webdav_enabled = options.get(read_config_value(config, 'WebDAV', '启用WebDAV上传(是/否)', "否"), False)
+    webdav_enabled = not nas_archive and options.get(
+        read_config_value(config, 'WebDAV', '启用WebDAV上传(是/否)', '否'), False,
+    )
     webdav_server = read_config_value(config, 'WebDAV', 'WebDAV服务器地址', "")
     webdav_remote_dir = read_config_value(config, 'WebDAV', 'WebDAV远程目录', "")
     webdav_username = read_config_value(config, 'WebDAV', 'WebDAV用户名', "")
@@ -2163,7 +2259,11 @@ while True:
                 monitoring_getter=lambda: monitoring,
                 default_quality_getter=lambda: video_record_quality,
                 logger=logger,
-                download_dir=record_root_dir,  # 添加下载目录路径
+                download_dir=str(nas_archive.ready_dir) if nas_archive else record_root_dir,
+                nas_archive=nas_archive,
+                wx_recorder=wx_recorder,
+                nas_settings=nas_settings,
+                nas_apply_settings=apply_nas_settings if nas_settings else None,
             )
             dashboard_server = DashboardServer(dashboard_state, web_console_host, web_console_port, static_dir)
             dashboard_server.start()
@@ -2227,7 +2327,7 @@ while True:
     else:
         video_save_type = "TS"
 
-    check_path = video_save_path or default_path
+    check_path = str(nas_archive.work_dir / 'native') if nas_archive else video_save_path or default_path
     if utils.check_disk_capacity(check_path, show=first_run) < disk_space_limit:
         exit_recording = True
         if not has_recording_tasks():

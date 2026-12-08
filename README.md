@@ -441,6 +441,8 @@ uv run main.py
 
 在运行命令之前，请确保您的机器上安装了 [Docker](https://docs.docker.com/get-docker/) 和 [Docker Compose](https://docs.docker.com/compose/install/) 
 
+在 NAS 上录制抖音、快手和微信视频号，并通过飞牛同步成品，请参阅 [NAS 聚合录播与飞牛同步](DEPLOYMENT.md#nas-聚合录播与飞牛同步)。
+
 1.快速启动
 
 最简单方法是运行项目中的 [docker-compose.yaml](https://github.com/ihmily/DouyinLiveRecorder/blob/main/docker-compose.yaml) 文件，只需简单执行以下命令：

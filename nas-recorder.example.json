@@ -1,0 +1,10 @@
+{
+  "root": "/app/downloads",
+  "output_folder": "",
+  "wechat_url": "",
+  "wechat_poll_seconds": 60,
+  "rclone_config": "/app/config/rclone/rclone.conf",
+  "targets": {},
+  "routes": {},
+  "categories": {}
+}

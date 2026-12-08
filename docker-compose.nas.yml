@@ -1,0 +1,19 @@
+services:
+  recorder:
+    build: .
+    image: douyin-live-recorder:nas
+    restart: unless-stopped
+    environment:
+      NAS_RECORDER_CONFIG: /app/config/nas-recorder.json
+      NAS_EXTERNAL_SYNC: ${NAS_EXTERNAL_SYNC:-1}
+      NAS_HOST_RECORDINGS_DIR: ${NAS_RECORDINGS_DIR:-./downloads}
+      TERM: xterm-256color
+      TZ: ${NAS_TIMEZONE:-Asia/Shanghai}
+    tty: true
+    ports:
+      - "${NAS_BIND_ADDRESS:-127.0.0.1}:${NAS_WEB_PORT:-8721}:8721"
+    volumes:
+      - ${NAS_CONFIG_DIR:-./nas-config}:/app/config
+      - ${NAS_RECORDINGS_DIR:-./downloads}:/app/downloads
+      - ${NAS_LOG_DIR:-./logs}:/app/logs
+      - ${NAS_BACKUP_DIR:-./backup_config}:/app/backup_config

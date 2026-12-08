@@ -10,6 +10,7 @@ Function: Get live stream data.
 """
 
 import hashlib
+import os
 import random
 import subprocess
 import time
@@ -73,8 +74,7 @@ async def get_play_url_list(m3u8: str, proxy: OptionalStr = None, header: Option
 
 async def get_douyin_web_stream_data(url: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None):
     headers = {
-        'cookie': '',
-        'referer': 'https://live.douyin.com/335354047186',
+        'referer': 'https://live.douyin.com/',
         'user-agent': 'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) '
                       'Chrome/116.0.5845.97 Safari/537.36 Core/1.116.567.400 QQBrowser/19.7.6764.400',
     }
@@ -166,7 +166,6 @@ async def get_douyin_app_stream_data(url: str, proxy_addr: OptionalStr = None, c
                       'Chrome/141.0.0.0 Safari/537.36 Edg/141.0.0.0',
         'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
         'Referer': 'https://live.douyin.com/',
-        'Cookie': ''
     }
     if cookies:
         headers['Cookie'] = cookies
@@ -208,7 +207,9 @@ async def get_douyin_app_stream_data(url: str, proxy_addr: OptionalStr = None, c
                 room_data = await get_app_data(_room_id, _sec_uid)
             except UnsupportedUrlError:
                 unique_id = await get_unique_id(url, proxy_addr=proxy_addr)
-                return await get_douyin_stream_data(f'https://live.douyin.com/{unique_id}')
+                return await get_douyin_stream_data(
+                    f'https://live.douyin.com/{unique_id}', proxy_addr=proxy_addr, cookies=cookies
+                )
 
         if room_data['status'] == 2:
             if 'stream_url' not in room_data:
@@ -250,7 +251,6 @@ async def get_douyin_stream_data(url: str, proxy_addr: OptionalStr = None, cooki
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0',
         'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
         'Referer': 'https://live.douyin.com/',
-        'Cookie': ''
     }
     if cookies:
         headers['Cookie'] = cookies
@@ -384,9 +384,8 @@ async def get_kuaishou_stream_data2(url: str, proxy_addr: OptionalStr = None, co
     headers = {
         'User-Agent': 'ios/7.830 (ios 17.0; ; iPhone 15 (A2846/A3089/A3090/A3092))',
         'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-        'Referer': "https://www.kuaishou.com/short-video/3x224rwabjmuc9y?fid=1712760877&cc=share_copylink&followRefer=151&shareMethod=TOKEN&docId=9&kpn=KUAISHOU&subBiz=BROWSE_SLIDE_PHOTO&photoId=3x224rwabjmuc9y&shareId=17144298796566&shareToken=&shareResourceType=PHOTO_OTHER&userId=3xtnuitaz2982eg&shareType=1&et=1_i/2000048330179867715_h3052&shareMode=APP&originShareId=17144298796566&appType=21&shareObjectId=5230086626478274600&shareUrlOpened=0&timestamp=1663833792288&utm_source=app_share&utm_medium=app_share&utm_campaign=app_share&location=app_share",
+        'Referer': 'https://www.kuaishou.com/',
         'content-type': 'application/json',
-        'Cookie': '',
     }
     if cookies:
         headers['Cookie'] = cookies
@@ -428,7 +427,6 @@ async def get_huya_stream_data(url: str, proxy_addr: OptionalStr = None, cookies
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:123.0) Gecko/20100101 Firefox/123.0',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
         'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
-        'Cookie': '',
     }
     if cookies:
         headers['Cookie'] = cookies
@@ -566,8 +564,7 @@ async def get_token_js(rid: str, did: str, proxy_addr: OptionalStr = None) -> Li
 async def get_douyu_info_data(url: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None) -> dict:
     headers = {
         'User-Agent': 'ios/7.830 (ios 17.0; ; iPhone 15 (A2846/A3089/A3090/A3092))',
-        'Referer': 'https://m.douyu.com/3125893?rid=3125893&dyshid=0-96003918aa5365bc6dcb4933000316p1&dyshci=181',
-        'Cookie': ''
+        'Referer': 'https://m.douyu.com/',
     }
     if cookies:
         headers['Cookie'] = cookies
@@ -604,8 +601,7 @@ async def get_douyu_stream_data(rid: str, rate: str = '-1', proxy_addr: Optional
     params_list = await get_token_js(rid, did, proxy_addr=proxy_addr)
     headers = {
         'User-Agent': 'ios/7.830 (ios 17.0; ; iPhone 15 (A2846/A3089/A3090/A3092))',
-        'Referer': 'https://m.douyu.com/3125893?rid=3125893&dyshid=0-96003918aa5365bc6dcb4933000316p1&dyshci=181',
-        'Cookie': ''
+        'Referer': 'https://m.douyu.com/',
     }
     if cookies:
         headers['Cookie'] = cookies
@@ -633,7 +629,6 @@ async def get_yy_stream_data(url: str, proxy_addr: OptionalStr = None, cookies: 
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36 Edg/121.0.0.0',
         'Accept-Language': 'zh-CN,zh;q=0.8,zh-TW;q=0.7,zh-HK;q=0.5,en-US;q=0.3,en;q=0.2',
         'Referer': 'https://www.yy.com/',
-        'Cookie': ''
     }
     if cookies:
         headers['Cookie'] = cookies
@@ -1650,11 +1645,12 @@ async def login_popkontv(
     headers = {
         'Accept': 'application/json, text/plain, */*',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6',
-        'Authorization': '',
         'Content-Type': 'application/json',
         'Origin': 'https://www.popkontv.com',
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:124.0) Gecko/20100101 Firefox/124.0',
     }
+    if authorization := os.environ.get('POPKONTV_CLIENT_AUTHORIZATION'):
+        headers['Authorization'] = authorization
 
     data = {
         'partnerCode': code,
@@ -1858,7 +1854,6 @@ async def login_twitcasting(
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6',
         'Content-Type': 'application/x-www-form-urlencoded',
         'Referer': 'https://twitcasting.tv/indexcaslogin.php?redir=%2Findexloginwindow.php%3Fnext%3D%252F&keep=1',
-        'Cookie': '',
         'User-Agent': 'ios/7.830 (ios 17.0; ; iPhone 15 (A2846/A3089/A3090/A3092))',
     }
 
@@ -2025,9 +2020,8 @@ async def get_baidu_stream_data(url: str, proxy_addr: OptionalStr = None, cookie
 async def get_weibo_stream_data(url: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None) -> dict:
     headers = {
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6',
-        'Cookie': '',
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:124.0) Gecko/20100101 Firefox/124.0',
-        'Referer': 'https://weibo.com/u/5885340893'
+        'Referer': 'https://weibo.com/',
     }
     if cookies:
         headers['Cookie'] = cookies

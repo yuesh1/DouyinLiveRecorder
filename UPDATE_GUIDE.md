@@ -10,7 +10,7 @@
 
 1. **进入项目目录**
 ```bash
-cd /path/to/projects/DouyinLiveRecorder
+cd /path/to/DouyinLiveRecorder
 ```
 
 2. **拉取最新代码**
@@ -48,7 +48,7 @@ sudo cp /opt/docker/config/douyin-live-recorder/*.ini \
 
 2. **拉取最新代码**
 ```bash
-cd /path/to/projects/DouyinLiveRecorder
+cd /path/to/DouyinLiveRecorder
 git pull
 ```
 
@@ -151,7 +151,7 @@ sudo cp /opt/docker/backups/douyin-live-recorder/最新备份/*.ini \
    /opt/docker/config/douyin-live-recorder/
 
 # 2. 切换到旧版本代码
-cd /path/to/projects/DouyinLiveRecorder
+cd /path/to/DouyinLiveRecorder
 git checkout 提交哈希
 
 # 3. 重新构建并启动
@@ -205,7 +205,7 @@ docker images | grep douyin-live-recorder
 
 如果创建时间不是今天，重新构建：
 ```bash
-cd /path/to/projects/DouyinLiveRecorder
+cd /path/to/DouyinLiveRecorder
 docker build -t douyin-live-recorder:latest . --no-cache
 docker compose -f /opt/docker/compose/douyin-live-recorder/docker-compose.yml up -d --force-recreate
 ```
@@ -216,7 +216,7 @@ docker compose -f /opt/docker/compose/douyin-live-recorder/docker-compose.yml up
 
 ### 查看本地与远程的差异
 ```bash
-cd /path/to/projects/DouyinLiveRecorder
+cd /path/to/DouyinLiveRecorder
 git fetch
 git log HEAD..origin/main --oneline
 ```
@@ -259,7 +259,7 @@ ls -la /opt/docker/backups/douyin-live-recorder/
 如果你信任更新脚本，可以一键完成：
 
 ```bash
-cd /path/to/projects/DouyinLiveRecorder && \
+cd /path/to/DouyinLiveRecorder && \
 git pull && \
 sudo bash update.sh
 ```

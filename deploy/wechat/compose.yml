@@ -1,0 +1,60 @@
+# WeChat Channels sidecar (amd64). Build the image with ./build-amd64.sh, start the
+# NAS recorder project first (it owns the network), then:
+#
+#   mkdir -p secrets && chmod 700 secrets
+#   (umask 077; printf '%s' "$(openssl rand -hex 24)" > secrets/webtop-auth)
+#   NAS_RECORDER_NETWORK=<recorder network> docker compose up -d
+#
+# The password file must not contain a newline. The desktop is at
+# https://<WX_BIND_ADDRESS>:<WX_HTTPS_PORT> (self-signed certificate). The recorder
+# reaches the downloader at http://wx-channels:2022; ports 2022/2023 are never
+# published. WX_CONFIG_DIR and WX_DOWNLOADS_DIR take a host path starting with
+# / or ./ and default to named volumes.
+name: wx-recorder
+
+services:
+  wx-channels:
+    image: ${WX_IMAGE:-fnos-wx-recorder:v261106-amd64}
+    platform: linux/amd64
+    pull_policy: never
+    hostname: wx-linux
+    restart: unless-stopped
+    shm_size: 1gb
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    security_opt:
+      - seccomp=unconfined
+    environment:
+      PUID: ${WX_PUID:-1000}
+      PGID: ${WX_PGID:-1000}
+      TZ: ${WX_TIMEZONE:-Asia/Shanghai}
+      RESOLUTION: ${WX_RESOLUTION:-1920x1080x24}
+      CUSTOM_USER: ${WX_WEB_USER:-abc}
+      FILE__PASSWORD: /run/secrets/webtop_auth
+    secrets:
+      - webtop_auth
+    ports:
+      # Loopback by default; set WX_BIND_ADDRESS to a trusted LAN or Tailscale IP.
+      - "${WX_BIND_ADDRESS:-127.0.0.1}:${WX_HTTPS_PORT:-3001}:3001"
+    volumes:
+      - ${WX_CONFIG_DIR:-wx-config}:/config
+      - ${WX_DOWNLOADS_DIR:-wx-downloads}:/config/Downloads
+    networks:
+      recorder:
+        aliases:
+          - wx-channels
+
+secrets:
+  webtop_auth:
+    file: ${WX_PASSWORD_FILE:-./secrets/webtop-auth}
+
+volumes:
+  wx-config:
+  wx-downloads:
+
+networks:
+  recorder:
+    external: true
+    name: ${NAS_RECORDER_NETWORK:?set NAS_RECORDER_NETWORK to the NAS recorder Docker network}

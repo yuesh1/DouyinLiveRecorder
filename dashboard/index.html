@@ -209,6 +209,12 @@
             max-height: 320px;
             overflow: auto;
         }
+        .tab-content > section, .tab-content > .grid {
+            margin-bottom: 18px;
+        }
+        .table-scroll {
+            overflow-x: auto;
+        }
         .accordion {
             margin-bottom: 10px;
             border: 1px solid rgba(148, 163, 184, 0.2);
@@ -362,7 +368,42 @@
             </form>
         </section>
     </div>
-    <section class="config-section">
+    <section id="nas-settings-section" hidden>
+        <h2>fnOS 归档设置</h2>
+        <p>fnOS 同步根目录：<strong id="nas-sync-path"></strong></p>
+        <p id="nas-sync-mode" class="muted"></p>
+        <div id="nas-settings-alert" role="status"></div>
+        <form id="nas-settings-form">
+            <div><label for="nas-output-folder">归档子文件夹（留空使用同步根目录）</label>
+                <input id="nas-output-folder" type="text" placeholder="可选，单层文件夹名称"></div>
+            <div><label for="nas-wechat-url">视频号服务地址</label>
+                <input id="nas-wechat-url" type="url" placeholder="可选，例如 http://wx:5000"></div>
+            <div><label for="nas-wechat-poll">视频号检测间隔（秒）</label>
+                <input id="nas-wechat-poll" type="number" min="5" max="3600" step="1" required></div>
+            <div class="toolbar">
+                <button type="submit" id="nas-save">保存设置</button>
+                <button type="button" id="nas-apply" disabled>应用设置</button>
+            </div>
+            <p id="nas-settings-status" class="muted"></p>
+        </form>
+    </section>
+    <section id="wx-section" hidden>
+        <h2>微信视频号</h2>
+        <div id="wx-alert" role="status"></div>
+        <form id="wx-form" class="toolbar">
+            <div>
+                <label for="wx-account">视频号账号</label>
+                <input id="wx-account" type="text" placeholder="例如 wxid@finder" required>
+            </div>
+            <div>
+                <label for="wx-anchor">主播昵称</label>
+                <input id="wx-anchor" type="text" placeholder="可选，默认使用账号">
+            </div>
+            <button type="submit" class="btn-small">添加视频号</button>
+        </form>
+        <div id="wx-rooms-container" class="table-scroll"></div>
+    </section>
+    <section class="config-section" id="config-section">
         <h2>配置概览</h2>
         <div id="config-container">
             <p>正在加载配置...</p>
@@ -376,8 +417,9 @@
             <h2>录制历史</h2>
             <div class="toolbar">
                 <span id="recordings-count" style="color:var(--muted);font-size:0.9rem;"></span>
+                <span id="nas-summary" class="muted" role="status"></span>
             </div>
-            <div id="recordings-container">
+            <div id="recordings-container" class="table-scroll">
                 <p>正在加载...</p>
             </div>
         </section>
@@ -436,10 +478,134 @@
     const editAlert = document.getElementById('edit-alert');
     const playerModal = document.getElementById('player-modal');
     const videoPlayer = document.getElementById('video-player');
+    const wxSection = document.getElementById('wx-section');
+    const wxForm = document.getElementById('wx-form');
+    const wxRoomsContainer = document.getElementById('wx-rooms-container');
+    const wxAlert = document.getElementById('wx-alert');
+    const nasSummary = document.getElementById('nas-summary');
+    const nasSettingsSection = document.getElementById('nas-settings-section');
+    const nasSettingsForm = document.getElementById('nas-settings-form');
+    const nasSettingsAlert = document.getElementById('nas-settings-alert');
+    const nasApplyButton = document.getElementById('nas-apply');
+    const nasSaveButton = document.getElementById('nas-save');
 
     let batchMode = false;
     let selectedRooms = new Set();
     let currentTab = 'monitor';
+    let nasEnabled = false;
+    let recordingsRequest = 0;
+    let wxRoomRequest = 0;
+    let wxMutationPending = false;
+    let externalSync = false;
+    let nasSettingsDirty = false;
+    let nasSettingsVersion = 0;
+    let nasSettingsBusy = false;
+    let nasRestartPending = false;
+    let nasReconnecting = false;
+    let nasSettingsRequest = 0;
+
+    function renderNasSettings(settings, updateInputs = false) {
+        externalSync = Boolean(settings.external_sync);
+        nasRestartPending = Boolean(settings.restart_pending);
+        document.getElementById('nas-sync-path').textContent = settings.sync_path || '—';
+        document.getElementById('nas-sync-mode').textContent = externalSync
+            ? '本程序仅归档到本地，由 fnOS 同步成品文件。' : '文件由 NAS 归档服务处理。';
+        if (updateInputs || (!nasSettingsDirty && !nasSettingsBusy)) {
+            document.getElementById('nas-output-folder').value = settings.output_folder || '';
+            document.getElementById('nas-wechat-url').value = settings.wechat_url || '';
+            document.getElementById('nas-wechat-poll').value = settings.wechat_poll_seconds;
+        }
+        document.getElementById('nas-settings-status').textContent = nasRestartPending
+            ? '设置已保存，点击“应用设置”后生效。' : '当前设置已生效。';
+        nasApplyButton.disabled = !nasRestartPending || nasSettingsDirty || nasSettingsBusy || nasReconnecting;
+        nasSaveButton.disabled = nasSettingsBusy || nasReconnecting;
+    }
+
+    async function refreshNasSettings() {
+        if (nasSettingsBusy || nasReconnecting) return;
+        const request = ++nasSettingsRequest;
+        try {
+            const data = await fetchJSON('/api/nas/settings');
+            if (request === nasSettingsRequest && !nasSettingsBusy && !nasReconnecting) renderNasSettings(data.settings);
+        } catch (error) {
+            if (request === nasSettingsRequest && !nasReconnecting) {
+                setAlert(`NAS 设置加载失败：${error.message}`, 'error', nasSettingsAlert);
+            }
+        }
+    }
+
+    async function waitForNasRestart() {
+        for (;;) {
+            await new Promise(resolve => setTimeout(resolve, 2000));
+            try {
+                const data = await fetchJSON('/api/nas/settings');
+                if (!data.settings.restart_pending) {
+                    window.location.reload();
+                    return;
+                }
+            } catch {
+                // 重启期间服务可能暂时不可用，等待它恢复。
+            }
+        }
+    }
+
+    nasSettingsForm.addEventListener('input', () => {
+        nasSettingsDirty = true;
+        nasSettingsVersion++;
+        nasApplyButton.disabled = true;
+    });
+
+    nasSettingsForm.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (nasSettingsBusy || nasReconnecting) return;
+        nasSettingsRequest++;
+        const version = nasSettingsVersion;
+        const payload = {
+            output_folder: document.getElementById('nas-output-folder').value,
+            wechat_url: document.getElementById('nas-wechat-url').value,
+            wechat_poll_seconds: Number(document.getElementById('nas-wechat-poll').value)
+        };
+        nasSettingsBusy = true;
+        nasSaveButton.disabled = true;
+        nasApplyButton.disabled = true;
+        try {
+            const data = await fetchJSON('/api/nas/settings', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+            });
+            nasSettingsDirty = version !== nasSettingsVersion;
+            nasSettingsBusy = false;
+            renderNasSettings(data.settings, !nasSettingsDirty);
+            setAlert('设置已保存', 'success', nasSettingsAlert);
+        } catch (error) {
+            setAlert(`保存失败：${error.message}`, 'error', nasSettingsAlert);
+        } finally {
+            nasSettingsBusy = false;
+            nasSaveButton.disabled = false;
+            nasApplyButton.disabled = !nasRestartPending || nasSettingsDirty;
+        }
+    });
+
+    nasApplyButton.addEventListener('click', async () => {
+        if (nasSettingsBusy || nasSettingsDirty || nasReconnecting || !nasRestartPending) return;
+        nasSettingsRequest++;
+        nasSettingsBusy = true;
+        nasApplyButton.disabled = true;
+        nasSaveButton.disabled = true;
+        try {
+            await fetchJSON('/api/nas/settings/apply', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+            });
+            nasReconnecting = true;
+            document.getElementById('nas-settings-status').textContent = '正在应用设置，等待服务恢复…';
+            waitForNasRestart();
+        } catch (error) {
+            setAlert(`应用失败：${error.message}`, 'error', nasSettingsAlert);
+            nasApplyButton.disabled = !nasRestartPending || nasSettingsDirty;
+            nasSaveButton.disabled = false;
+        } finally {
+            nasSettingsBusy = false;
+        }
+    });
 
     async function fetchJSON(path, options = {}) {
         const response = await fetch(path, options);
@@ -458,12 +624,12 @@
         const rows = liveList.map(item => `
             <tr>
                 <td>
-                    <div>${item.anchor_name}</div>
-                    <div class="muted" style="color:var(--muted);font-size:0.85rem;">${item.platform}</div>
+                    <div>${escapeHTML(item.anchor_name)}</div>
+                    <div class="muted">${escapeHTML(item.platform)}</div>
                 </td>
-                <td>${item.quality || '未知'}</td>
+                <td>${escapeHTML(item.quality || '未知')}</td>
                 <td>${formatDuration(item.duration)}</td>
-                <td><a href="${item.live_url}" target="_blank" style="color:var(--accent);">进入直播</a></td>
+                <td>${externalLink(item.live_url, '进入直播')}</td>
             </tr>
         `).join('');
         liveContainer.innerHTML = `
@@ -488,18 +654,18 @@
         }
         const rows = rooms.map(room => `
             <tr>
-                ${batchMode ? `<td><input type="checkbox" class="checkbox room-checkbox" data-url="${room.url}"></td>` : ''}
-                <td>${room.anchor || '未命名'}</td>
-                <td>${room.quality}</td>
+                ${batchMode ? `<td><input type="checkbox" class="checkbox room-checkbox" data-url="${escapeHTML(room.url)}"></td>` : ''}
+                <td>${escapeHTML(room.anchor || '未命名')}</td>
+                <td>${escapeHTML(room.quality)}</td>
                 <td>${room.commented ? '<span class="pill">已暂停</span>' : '<span class="pill" style="background:rgba(74,222,128,0.15);color:var(--success);">监控中</span>'}</td>
-                <td><a href="${room.url}" target="_blank" style="color:var(--accent);">打开</a></td>
+                <td>${externalLink(room.url, '打开')}</td>
                 <td>
                     <div class="action-buttons">
-                        <button class="btn-toggle" data-url="${room.url}" data-anchor="${room.anchor || '未命名'}" data-commented="${room.commented}">
+                        <button class="btn-toggle" data-url="${escapeHTML(room.url)}" data-anchor="${escapeHTML(room.anchor || '未命名')}" data-commented="${room.commented}">
                             ${room.commented ? '恢复' : '暂停'}
                         </button>
-                        <button class="btn-edit" data-url="${room.url}" data-anchor="${room.anchor || '未命名'}" data-quality="${room.quality}">编辑</button>
-                        <button class="btn-delete" data-url="${room.url}" data-anchor="${room.anchor || '未命名'}">删除</button>
+                        <button class="btn-edit" data-url="${escapeHTML(room.url)}" data-anchor="${escapeHTML(room.anchor || '未命名')}" data-quality="${escapeHTML(room.quality)}">编辑</button>
+                        <button class="btn-delete" data-url="${escapeHTML(room.url)}" data-anchor="${escapeHTML(room.anchor || '未命名')}">删除</button>
                     </div>
                 </td>
             </tr>
@@ -521,52 +687,87 @@
         `;
 
         // 添加事件监听
-        document.querySelectorAll('.btn-delete').forEach(btn => btn.addEventListener('click', handleDelete));
-        document.querySelectorAll('.btn-toggle').forEach(btn => btn.addEventListener('click', handleToggle));
-        document.querySelectorAll('.btn-edit').forEach(btn => btn.addEventListener('click', handleEdit));
-        document.querySelectorAll('.room-checkbox').forEach(cb => cb.addEventListener('change', updateSelectedCount));
+        roomsContainer.querySelectorAll('.btn-delete').forEach(btn => btn.addEventListener('click', handleDelete));
+        roomsContainer.querySelectorAll('.btn-toggle').forEach(btn => btn.addEventListener('click', handleToggle));
+        roomsContainer.querySelectorAll('.btn-edit').forEach(btn => btn.addEventListener('click', handleEdit));
+        roomsContainer.querySelectorAll('.room-checkbox').forEach(cb => cb.addEventListener('change', updateSelectedCount));
     }
 
     function renderConfig(config) {
         const sections = Object.entries(config).map(([section, values]) => {
+            const secretPattern = /cookie|token|password|passwd|secret|key|密码|令牌|授权/i;
             const rows = Object.entries(values)
-                .map(([key, value]) => `<div><strong>${key}</strong>: ${sanitize(value)}</div>`)
+                .filter(([key]) => !secretPattern.test(key))
+                .map(([key, value]) => `<div><strong>${escapeHTML(key)}</strong>: ${escapeHTML(value)}</div>`)
                 .join('');
+            if (!rows) return '';
             return `
                 <details class="accordion">
-                    <summary>${section}</summary>
+                    <summary>${escapeHTML(section)}</summary>
                     <div>${rows}</div>
                 </details>
             `;
         }).join('');
-        configContainer.innerHTML = sections || '<p>未读取到配置内容。</p>';
+        configContainer.innerHTML = sections || '<p>未读取到可展示的配置内容。</p>';
     }
 
-    function renderRecordings(recordings) {
-        if (!recordings.length) {
+    const NAS_FILE_STATES = new Map([
+        ['queued', '待归档'], ['publishing', '归档中'], ['archived', '已归档'],
+        ['invalid', '文件校验失败'], ['error', '归档失败']
+    ]);
+    const NAS_TARGET_STATES = new Map([
+        ['pending', '待上传'], ['uploading', '上传中'], ['done', '上传完成'], ['failed', '上传失败']
+    ]);
+
+    function renderArchiveState(item) {
+        if (!item) return '—';
+        const uploads = externalSync ? '' : Object.entries(item.targets || {}).map(([target, state]) => `
+            <div class="muted">${escapeHTML(target)} · ${NAS_TARGET_STATES.get(state) || '状态未知'}</div>
+        `).join('');
+        const localOnly = item.state === 'archived' ? `<div class="muted">${externalSync ? '本地归档' : '仅 NAS'}</div>` : '';
+        return `<span class="pill">${NAS_FILE_STATES.get(item.state) || '状态未知'}</span>${uploads || localOnly}`;
+    }
+
+    function renderRecordings(recordings, archive) {
+        const items = (archive && archive.items) || [];
+        const archiveByPath = new Map(items.map(item => [item.path, item]));
+        const readyPaths = new Set(recordings.map(rec => rec.path));
+        const history = recordings.map(rec => ({ ...rec, playable: true, archive: archiveByPath.get(rec.path) }));
+        for (const item of items) {
+            if (readyPaths.has(item.path)) continue;
+            history.push({
+                anchor: item.anchor, platform: item.platform, filename: item.name,
+                modified: item.recorded_at, playable: false, archive: item
+            });
+        }
+
+        document.getElementById('recordings-count').textContent = recordings.length
+            ? `共 ${recordings.length} 个录制文件`
+            : '';
+        if (!history.length) {
             recordingsContainer.innerHTML = '<p>暂无录制历史。</p>';
-            document.getElementById('recordings-count').textContent = '';
             return;
         }
 
-        const rows = recordings.map(rec => `
+        const rows = history.map(rec => {
+            const playButton = rec.playable
+                ? `<button class="btn-play" data-path="${escapeHTML(rec.path)}" data-filename="${escapeHTML(rec.filename)}">▶ 播放</button>`
+                : '—';
+            return `
             <tr>
                 <td>
-                    <div>${rec.anchor}</div>
-                    <div class="muted">${rec.platform}</div>
+                    <div>${escapeHTML(rec.anchor)}</div>
+                    <div class="muted">${escapeHTML(rec.platform)}</div>
                 </td>
                 <td>
-                    <div>${rec.filename}</div>
-                    <div class="file-size">${rec.size_mb} MB</div>
+                    <div>${escapeHTML(rec.filename)}</div>
+                    ${rec.playable ? `<div class="file-size">${escapeHTML(rec.size_mb)} MB</div>` : ''}
                 </td>
-                <td>${new Date(rec.modified).toLocaleString('zh-CN')}</td>
-                <td>
-                    <div class="action-buttons">
-                        <button class="btn-play" data-path="${rec.path}" data-filename="${rec.filename}">▶ 播放</button>
-                    </div>
-                </td>
+                <td>${rec.modified ? new Date(rec.modified.replace(' ', 'T')).toLocaleString('zh-CN') : '—'}</td>
+                ${nasEnabled ? `<td>${renderArchiveState(rec.archive)}</td>` : ''}
+                <td><div class="action-buttons">${playButton}</div></td>
             </tr>
-        `).join('');
+        `;}).join('');
 
         recordingsContainer.innerHTML = `
             <table>
@@ -575,6 +776,7 @@
                         <th>主播</th>
                         <th>文件名</th>
                         <th>录制时间</th>
+                        ${nasEnabled ? `<th>${externalSync ? '归档状态' : '归档与上传'}</th>` : ''}
                         <th>操作</th>
                     </tr>
                 </thead>
@@ -582,16 +784,13 @@
             </table>
         `;
 
-        document.getElementById('recordings-count').textContent = `共 ${recordings.length} 个录制文件`;
-
-        // 添加播放按钮事件
-        document.querySelectorAll('.btn-play').forEach(btn => {
+        recordingsContainer.querySelectorAll('.btn-play').forEach(btn => {
             btn.addEventListener('click', handlePlay);
         });
     }
 
     function handlePlay(event) {
-        const btn = event.target;
+        const btn = event.currentTarget;
         const path = btn.dataset.path;
         const filename = btn.dataset.filename;
 
@@ -629,23 +828,122 @@
     }
 
     async function loadRecordings() {
-        try {
-            const data = await fetchJSON('/api/recordings');
-            renderRecordings(data.recordings || []);
-        } catch (error) {
-            console.error('加载录制历史失败:', error);
-            recordingsContainer.innerHTML = '<p>加载失败，请稍后重试</p>';
+        const request = ++recordingsRequest;
+        const [recordings, archive] = await Promise.allSettled([
+            fetchJSON('/api/recordings'),
+            nasEnabled ? fetchJSON('/api/nas/status') : null
+        ]);
+        if (request !== recordingsRequest) return;
+
+        const status = archive.value;
+        if (archive.status === 'rejected') {
+            nasSummary.textContent = 'NAS 归档状态加载失败';
+        } else if (status) {
+            const label = status.enabled ? 'NAS' : 'NAS 归档未启动';
+            nasSummary.textContent = externalSync
+                ? `${label} · 成品 ${status.ready_count} · 本地归档，fnOS 负责同步`
+                : `${label} · 成品 ${status.ready_count} · 待分发 ${status.pending_count} · 上传失败 ${status.failed_count}`;
+        } else {
+            nasSummary.textContent = '';
+        }
+
+        if (recordings.status === 'fulfilled') {
+            renderRecordings(recordings.value.recordings || [], status);
+        } else {
+            recordingsContainer.textContent = '录制历史加载失败，请稍后重试。';
         }
     }
 
-    function setAlert(message, type = 'success') {
-        formAlert.innerHTML = `<div class="alert ${type}">${message}</div>`;
-        setTimeout(() => formAlert.innerHTML = '', 4000);
+    const WX_ROOM_STATES = new Map([
+        ['pending', '等待检测'], ['offline', '未开播'], ['online', '直播中'],
+        ['recording', '录制中'], ['downloading', '正在导入'], ['archived', '已归档'],
+        ['disabled', '已暂停'], ['disconnected', '微信会话断开'], ['error', '检测或录制失败']
+    ]);
+
+    function renderWxRooms(rooms) {
+        if (!rooms.length) {
+            wxRoomsContainer.innerHTML = '<p>尚未配置视频号。</p>';
+            return;
+        }
+        const rows = rooms.map(room => `
+            <tr>
+                <td>
+                    <div>${escapeHTML(room.anchor || room.account)}</div>
+                    <div class="muted">${escapeHTML(room.account)}</div>
+                </td>
+                <td>${room.enabled ? '监控中' : '已暂停'}</td>
+                <td><span class="pill">${WX_ROOM_STATES.get(room.status) || (room.error ? '检测或录制失败' : '等待检测')}</span></td>
+                <td>
+                    <div class="action-buttons">
+                        <button type="button" class="btn-toggle" data-account="${escapeHTML(room.account)}" data-enabled="${!room.enabled}">
+                            ${room.enabled ? '暂停' : '恢复'}
+                        </button>
+                        <button type="button" class="btn-delete" data-account="${escapeHTML(room.account)}">删除</button>
+                    </div>
+                </td>
+            </tr>
+        `).join('');
+        wxRoomsContainer.innerHTML = `
+            <table>
+                <thead><tr><th>主播</th><th>监控</th><th>会话与录制状态</th><th>操作</th></tr></thead>
+                <tbody>${rows}</tbody>
+            </table>
+        `;
     }
 
-    function sanitize(value) {
-        if (typeof value !== 'string') return value;
-        return value.replace(/[<>]/g, '');
+    async function refreshWxRooms() {
+        const request = ++wxRoomRequest;
+        try {
+            const data = await fetchJSON('/api/wx/rooms');
+            if (request === wxRoomRequest) renderWxRooms(data.rooms || []);
+        } catch {
+            if (request === wxRoomRequest) wxRoomsContainer.textContent = '视频号列表加载失败，请稍后重试。';
+        }
+    }
+
+    async function updateWxRooms(path, method, payload, message) {
+        if (wxMutationPending) return false;
+        wxMutationPending = true;
+        try {
+            await fetchJSON(path, {
+                method,
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            setAlert(message, 'success', wxAlert);
+            await refreshWxRooms();
+            return true;
+        } catch (error) {
+            setAlert(error.message, 'error', wxAlert);
+            return false;
+        } finally {
+            wxMutationPending = false;
+        }
+    }
+
+    function setAlert(message, type = 'success', container = formAlert) {
+        const alert = document.createElement('div');
+        alert.className = `alert ${type}`;
+        alert.textContent = message;
+        container.replaceChildren(alert);
+        setTimeout(() => alert.remove(), 4000);
+    }
+
+    function escapeHTML(value) {
+        const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+        return String(value ?? '').replace(/[&<>"']/g, char => entities[char]);
+    }
+
+    function externalLink(url, label) {
+        try {
+            const link = new URL(url);
+            if (['http:', 'https:'].includes(link.protocol) && !link.username && !link.password) {
+                return `<a href="${escapeHTML(link.href)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">${label}</a>`;
+            }
+        } catch {
+            // 直播间地址缺失或格式错误时只显示占位符。
+        }
+        return '—';
     }
 
     function formatDuration(seconds) {
@@ -668,6 +966,13 @@
             renderLive(live.live || []);
             renderRooms(rooms.rooms || []);
             renderConfig(config.config || {});
+            nasEnabled = Boolean(status.nas_enabled);
+            nasSettingsSection.hidden = !status.nas_settings_available;
+            document.getElementById('config-section').hidden = Boolean(status.nas_settings_available);
+            if (status.nas_settings_available && !nasReconnecting) await refreshNasSettings();
+            wxSection.hidden = !status.wx_enabled;
+            if (status.wx_enabled && !wxMutationPending) refreshWxRooms();
+            if (currentTab === 'recordings') loadRecordings();
         } catch (error) {
             console.error(error);
             statusLabel.textContent = '加载失败，请检查服务是否运行';
@@ -804,6 +1109,41 @@
         }
     }
 
+    wxForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const account = document.getElementById('wx-account').value.trim();
+        const anchor = document.getElementById('wx-anchor').value.trim();
+        const button = wxForm.querySelector('button[type="submit"]');
+        button.disabled = true;
+        try {
+            if (await updateWxRooms('/api/wx/rooms', 'POST', { account, anchor }, '已添加视频号监控')) {
+                wxForm.reset();
+            }
+        } finally {
+            button.disabled = false;
+        }
+    });
+
+    wxRoomsContainer.addEventListener('click', async (event) => {
+        const button = event.target.closest('button[data-account]');
+        if (!button || wxMutationPending) return;
+        const { account, enabled } = button.dataset;
+        if (enabled === undefined && !confirm(`确定要删除视频号「${account}」的监控吗？`)) return;
+
+        button.disabled = true;
+        try {
+            if (enabled === undefined) {
+                await updateWxRooms('/api/wx/rooms', 'DELETE', { account }, '已删除视频号监控');
+            } else {
+                const nextEnabled = enabled === 'true';
+                await updateWxRooms('/api/wx/rooms/toggle', 'POST', { account, enabled: nextEnabled },
+                    nextEnabled ? '已恢复视频号监控' : '已暂停视频号监控');
+            }
+        } finally {
+            button.disabled = false;
+        }
+    });
+
     document.getElementById('room-form').addEventListener('submit', async (event) => {
         event.preventDefault();
         const payload = {
@@ -837,13 +1177,13 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ url, anchor, quality })
             });
-            editAlert.innerHTML = '<div class="alert success">更新成功 ✅</div>';
+            setAlert('更新成功 ✅', 'success', editAlert);
             setTimeout(() => {
                 editModal.classList.remove('show');
                 refreshAll();
             }, 1000);
         } catch (error) {
-            editAlert.innerHTML = `<div class="alert error">更新失败: ${error.message}</div>`;
+            setAlert(`更新失败: ${error.message}`, 'error', editAlert);
         }
     });
 
@@ -887,6 +1227,8 @@
     setInterval(() => {
         if (currentTab === 'monitor') {
             refreshAll();
+        } else if (nasEnabled) {
+            loadRecordings();
         }
     }, 10000);
 </script>

@@ -12,11 +12,23 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
 from socketserver import ThreadingMixIn, TCPServer
-from typing import Any, Callable, Dict, List, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Tuple
 from urllib.parse import urlparse, unquote
+
+if TYPE_CHECKING:
+    from .nas_archive import NasArchive
+    from .wechat_recorder import WechatRecorder
 
 
 QUALITY_CHOICES = ("原画", "蓝光", "超清", "高清", "标清", "流畅")
+VIDEO_CONTENT_TYPES = {
+    '.ts': 'video/mp2t',
+    '.mp4': 'video/mp4',
+    '.flv': 'video/x-flv',
+    '.mkv': 'video/x-matroska',
+    '.m4a': 'audio/mp4',
+    '.mp3': 'audio/mpeg',
+}
 
 
 @dataclass
@@ -34,12 +46,23 @@ class DashboardState:
     default_quality_getter: Callable[[], str]
     logger: Any
     download_dir: str = None  # 添加下载目录路径
+    nas_archive: NasArchive | None = None
+    wx_recorder: WechatRecorder | None = None
+    nas_settings: Any | None = None
+    nas_apply_settings: Callable[[], Any] | None = None
 
     def read_config(self) -> Dict[str, Dict[str, str]]:
         parser = configparser.RawConfigParser()
         parser.optionxform = str
         parser.read(self.config_path, encoding=self.encoding)
-        return {section: dict(parser.items(section)) for section in parser.sections()}
+        secret_pattern = re.compile(r'cookie|token|password|passwd|secret|key|密码|令牌|授权', re.I)
+        return {
+            section: {
+                key: value for key, value in parser.items(section)
+                if not secret_pattern.search(key) and not re.search(r'https?://[^\s/]*@', value, re.I)
+            }
+            for section in parser.sections()
+        }
 
     def list_rooms(self) -> List[Dict[str, Any]]:
         rooms: List[Dict[str, Any]] = []
@@ -290,19 +313,58 @@ class DashboardState:
         live_rooms.sort(key=lambda item: item["record_name"])
         return live_rooms
 
+    def list_wx_rooms(self) -> List[Dict[str, Any]]:
+        # 只投影展示字段：不把原始 error 文本（可能含上游地址或路径）返回给页面。
+        return [
+            {
+                "account": str(room.get("account") or ""),
+                "anchor": str(room.get("anchor") or ""),
+                "enabled": bool(room.get("enabled")),
+                "status": str(room.get("status") or ""),
+                "error": bool(room.get("error")),
+            }
+            for room in self.wx_recorder.list_rooms()
+        ]
+
+    def nas_status(self) -> Dict[str, Any]:
+        # 只投影展示字段：不返回 root、items[].error、attempts 等可能含路径或上游细节的值。
+        status = self.nas_archive.status()
+        items = []
+        for item in status.get("items") or []:
+            targets = item.get("targets") or {}
+            items.append({
+                "name": str(item.get("name") or ""),
+                "path": str(item.get("path") or ""),
+                "anchor": str(item.get("anchor") or ""),
+                "platform": str(item.get("platform") or ""),
+                "recorded_at": str(item.get("recorded_at") or ""),
+                "state": str(item.get("state") or ""),
+                "targets": {
+                    str(target): str(state if isinstance(state, str) else "")
+                    for target, state in (targets.items() if isinstance(targets, dict) else ())
+                },
+            })
+        return {
+            "enabled": bool(status.get("enabled")),
+            "ready_count": int(status.get("ready_count") or 0),
+            "pending_count": int(status.get("pending_count") or 0),
+            "failed_count": int(status.get("failed_count") or 0),
+            "items": items,
+        }
+
     def list_recordings(self) -> List[Dict[str, Any]]:
         """列出所有录制的视频文件"""
         if not self.download_dir or not os.path.exists(self.download_dir):
             return []
 
         recordings = []
-        video_extensions = ('.ts', '.mp4', '.flv', '.mkv', '.m4a', '.mp3')
 
         try:
             # 遍历下载目录
             for root, dirs, files in os.walk(self.download_dir):
                 for filename in files:
-                    if filename.lower().endswith(video_extensions):
+                    extension = os.path.splitext(filename)[1]
+                    if extension.lower() in VIDEO_CONTENT_TYPES:
                         filepath = os.path.join(root, filename)
                         rel_path = os.path.relpath(filepath, self.download_dir)
 
@@ -311,16 +373,13 @@ class DashboardState:
                             file_size = stat.st_size
                             modified_time = datetime.datetime.fromtimestamp(stat.st_mtime)
 
-                            # 解析文件名获取信息
-                            # 格式: 主播名_日期_时间_序号.扩展名
-                            parts = filename.rsplit('.', 1)
-                            name_without_ext = parts[0] if len(parts) > 0 else filename
-                            extension = parts[1] if len(parts) > 1 else ''
-
                             # 提取主播名和平台
                             path_parts = rel_path.split(os.sep)
-                            platform = path_parts[0] if len(path_parts) > 0 else "未知"
-                            anchor = path_parts[1] if len(path_parts) > 1 else "未知"
+                            if self.nas_archive is not None and len(path_parts) >= 4:
+                                platform, anchor = path_parts[-4], path_parts[-3]
+                            else:
+                                platform = path_parts[0] if len(path_parts) > 0 else "未知"
+                                anchor = path_parts[1] if len(path_parts) > 1 else "未知"
 
                             recordings.append({
                                 "filename": filename,
@@ -417,14 +476,34 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
 
         # API 路由
         if parsed.path == "/api/config":
+            if self.state.nas_settings is not None:
+                return self._json_response({"config": {}})
             return self._json_response({"config": self.state.read_config()})
         if parsed.path == "/api/rooms":
             return self._json_response({"rooms": self.state.list_rooms()})
+        if parsed.path == "/api/wx/rooms":
+            if self.state.wx_recorder is None:
+                return self._json_response({"error": "视频号监控未启用"}, status=404)
+            return self._json_response({"rooms": self.state.list_wx_rooms()})
+        if parsed.path == "/api/nas/status":
+            if self.state.nas_archive is None:
+                return self._json_response({"error": "NAS 归档未启用"}, status=404)
+            return self._json_response(self.state.nas_status())
+        if parsed.path == "/api/nas/settings":
+            if self.state.nas_settings is None:
+                return self._json_response({"error": "NAS 设置不可用"}, status=404)
+            try:
+                return self._json_response({"settings": self.state.nas_settings.snapshot()})
+            except (ValueError, RuntimeError) as exc:
+                return self._json_response({"error": str(exc)}, status=400)
         if parsed.path == "/api/live":
             return self._json_response({"live": self.state.list_live_rooms()})
         if parsed.path == "/api/status":
             return self._json_response({
                 "monitoring": self.state.monitoring_getter(),
+                "nas_enabled": self.state.nas_archive is not None,
+                "wx_enabled": self.state.wx_recorder is not None,
+                "nas_settings_available": self.state.nas_settings is not None,
                 "timestamp": datetime.datetime.now().isoformat()
             })
         if parsed.path == "/api/recordings":
@@ -439,12 +518,32 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        length = int(self.headers.get("Content-Length", 0) or 0)
-        body = self.rfile.read(length) if length else b"{}"
         try:
-            payload = json.loads(body.decode("utf-8"))
-        except json.JSONDecodeError:
+            payload = self._read_json_body()
+        except ValueError:
             return self._json_response({"error": "JSON格式错误"}, status=400)
+
+        if parsed.path == "/api/wx/rooms":
+            return self._update_wx_room(payload, "add")
+        if parsed.path == "/api/wx/rooms/toggle":
+            return self._update_wx_room(payload, "toggle")
+        if parsed.path == "/api/nas/settings":
+            if self.state.nas_settings is None:
+                return self._json_response({"error": "NAS 设置不可用"}, status=404)
+            try:
+                return self._json_response({"settings": self.state.nas_settings.save(payload)})
+            except (ValueError, RuntimeError) as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+        if parsed.path == "/api/nas/settings/apply":
+            if self.state.nas_settings is None or self.state.nas_apply_settings is None:
+                return self._json_response({"error": "NAS 设置应用不可用"}, status=404)
+            try:
+                if not self.state.nas_settings.snapshot().get("restart_pending"):
+                    raise ValueError("设置已生效，无需重新应用")
+                self.state.nas_apply_settings()
+            except (ValueError, RuntimeError) as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response({"ok": True})
 
         if parsed.path == "/api/rooms":
             try:
@@ -471,12 +570,13 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
 
     def do_DELETE(self):
         parsed = urlparse(self.path)
-        length = int(self.headers.get("Content-Length", 0) or 0)
-        body = self.rfile.read(length) if length else b"{}"
         try:
-            payload = json.loads(body.decode("utf-8"))
-        except json.JSONDecodeError:
+            payload = self._read_json_body()
+        except ValueError:
             return self._json_response({"error": "JSON格式错误"}, status=400)
+
+        if parsed.path == "/api/wx/rooms":
+            return self._update_wx_room(payload, "delete")
 
         if parsed.path == "/api/rooms":
             try:
@@ -493,6 +593,47 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
             return self._json_response({"result": result})
 
         return self._json_response({"error": "未知接口"}, status=404)
+
+    def _read_json_body(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        if length < 0:
+            raise ValueError("Invalid Content-Length")
+        body = self.rfile.read(length) if length else b"{}"
+        payload = json.loads(body.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("Expected a JSON object")
+        return payload
+
+    def _update_wx_room(self, payload: Dict[str, Any], action: str):
+        recorder = self.state.wx_recorder
+        if recorder is None:
+            return self._json_response({"error": "视频号监控未启用"}, status=404)
+
+        account = payload.get("account")
+        if not isinstance(account, str) or not account.strip():
+            return self._json_response({"error": "请输入视频号账号"}, status=400)
+        account = account.strip()
+
+        try:
+            if action == "add":
+                # anchor 可省略：WechatRecorder 会回退为账号显示名，并自行规范化 @finder 后缀。
+                anchor = payload.get("anchor")
+                if anchor is not None and not isinstance(anchor, str):
+                    return self._json_response({"error": "主播昵称格式不正确"}, status=400)
+                recorder.add_room(account, (anchor or "").strip())
+            elif action == "toggle":
+                enabled = payload.get("enabled")
+                if not isinstance(enabled, bool):
+                    return self._json_response({"error": "请选择启用或暂停"}, status=400)
+                recorder.set_enabled(account, enabled)
+            else:
+                recorder.remove_room(account)
+        except KeyError:
+            return self._json_response({"error": "该视频号未在监控列表中"}, status=404)
+        except ValueError:
+            return self._json_response({"error": "请检查视频号账号及现有监控列表"}, status=400)
+
+        return self._json_response({"ok": True})
 
     def log_message(self, format: str, *args):
         if self.state.logger:
@@ -518,35 +659,19 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
             self.send_error(404, "Download directory not configured")
             return
 
-        # 安全检查：防止目录遍历攻击
-        safe_path = os.path.normpath(video_path).lstrip(os.sep + os.altsep if os.altsep else os.sep)
-        full_path = os.path.join(self.state.download_dir, safe_path)
-
-        # 确保文件在下载目录内
-        if not full_path.startswith(self.state.download_dir):
-            self.send_error(403, "Access denied")
-            return
-
-        if not os.path.isfile(full_path):
-            self.send_error(404, "File not found")
-            return
-
         try:
-            file_size = os.path.getsize(full_path)
+            download_dir = Path(self.state.download_dir).resolve()
+            full_path = (download_dir / video_path).resolve()
+            if not full_path.is_relative_to(download_dir):
+                self.send_error(403, "Access denied")
+                return
 
-            # 获取文件的 MIME 类型
-            extension = os.path.splitext(full_path)[1].lower()
-            content_type_map = {
-                '.ts': 'video/mp2t',
-                '.mp4': 'video/mp4',
-                '.flv': 'video/x-flv',
-                '.mkv': 'video/x-matroska',
-                '.m4a': 'audio/mp4',
-                '.mp3': 'audio/mpeg',
-            }
-            content_type = content_type_map.get(extension, 'application/octet-stream')
+            content_type = VIDEO_CONTENT_TYPES.get(full_path.suffix.lower())
+            if not content_type or not full_path.is_file():
+                self.send_error(404, "File not found")
+                return
 
-            # 处理范围请求（支持视频拖动）
+            file_size = full_path.stat().st_size
             range_header = self.headers.get('Range')
             if range_header:
                 # 解析范围请求
