@@ -528,12 +528,3 @@ function sign(options, cryptoJSPath){
 module.exports = {
     sign
 };
-
-// const options = {
-//     "accessToken": "",
-//     "tku": "3000006",
-//     "c": "10138100100000",
-//     "_st1": "1728621076958"
-// }
-// const cryptoJSPath = './crypto-js.min.js'
-// console.log(sign(options, cryptoJSPath))
