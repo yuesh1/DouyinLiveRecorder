@@ -2746,10 +2746,10 @@ async def get_haixiu_stream_url(url: str, proxy_addr: OptionalStr = None, cookie
         headers['Cookie'] = cookies
 
     room_id = url.split("?")[0].rsplit('/', maxsplit=1)[-1]
-    if 'haixiutv' in url:
-        access_token = ''
-    else:
-        access_token = ''
+    token_env = 'HAIXIU_ACCESS_TOKEN' if 'haixiutv' in url else 'LEHAITV_ACCESS_TOKEN'
+    access_token = os.environ.get(token_env)
+    if not access_token:
+        raise ValueError(f'{token_env} is required for this platform')
 
     params = {
         "accessToken": access_token,

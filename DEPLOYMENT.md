@@ -367,6 +367,7 @@ sudo chmod 600 /opt/docker/config/douyin-live-recorder/*.ini
 
 `config/config.ini` 和 `config/URL_config.ini` 提供空白配置模板。部署时从挂载目录填写所需的 Cookie、账号和直播间。使用 PopkonTV 自动登录且服务要求客户端授权时，在录播进程环境中设置 `POPKONTV_CLIENT_AUTHORIZATION`。
 
+嗨秀和乐嗨直播可分别通过录播进程的 `HAIXIU_ACCESS_TOKEN` 和 `LEHAITV_ACCESS_TOKEN` 环境变量配置访问令牌。
 
 2. **Web 控制台**：避免在公网暴露 Web 控制台端口，或使用反向代理 + 认证
 
