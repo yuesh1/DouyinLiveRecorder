@@ -304,8 +304,45 @@ See [nas-recorder.example.json](nas-recorder.example.json) for the JSON schema (
 
 ---
 
-## Credits & License
+## Acknowledgements
 
-- Built on top of **[ihmily/DouyinLiveRecorder](https://github.com/ihmily/DouyinLiveRecorder)** (related projects: [StreamCap](https://github.com/ihmily/StreamCap), [streamget](https://github.com/ihmily/streamget)).
-- WeChat Channels live integration uses **[ltaoo/wx_channels_download](https://github.com/ltaoo/wx_channels_download)**.
-- Released under the [MIT License](LICENSE).
+This project builds upon the work of many open-source projects and contributors:
+
+- **[ihmily/DouyinLiveRecorder](https://github.com/ihmily/DouyinLiveRecorder)** — The upstream live stream recording engine created by [Hmily](https://github.com/ihmily) and its community contributors (see also [StreamCap](https://github.com/ihmily/StreamCap) and [streamget](https://github.com/ihmily/streamget)).
+- **[ltaoo/wx_channels_download](https://github.com/ltaoo/wx_channels_download)** — Upstream WeChat Channels downloader and Streamable HTTP MCP server used for automated WeChat Channels live recording in NAS mode.
+- **Core Open-Source Tooling**: [FFmpeg](https://ffmpeg.org/) (recording, remuxing, and `ffprobe` validation), [rclone](https://rclone.org/) (idempotent cloud delivery), [LinuxServer.io Webtop](https://github.com/linuxserver/docker-webtop) (base container for the WeChat Channels desktop sidecar), [httpx](https://www.python-httpx.org/), [Requests](https://requests.readthedocs.io/), [Loguru](https://github.com/Delgan/loguru), and [PyCryptodome](https://www.pycryptodome.org/).
+
+---
+
+## Citation & References
+
+If you reference or build upon this repository in documentation, blog posts, or derivative projects, please credit both this fork and the upstream project:
+
+```bibtex
+@software{yuesh1_douyinliverecorder,
+  author       = {yuesh1 and Hmily and {DouyinLiveRecorder Contributors}},
+  title        = {DouyinLiveRecorder: Multi-Platform Live Stream Recorder with Web Dashboard, NAS Archiving, and WeChat Channels Support},
+  url          = {https://github.com/yuesh1/DouyinLiveRecorder},
+  license      = {MIT}
+}
+
+@software{hmily_douyinliverecorder,
+  author       = {Hmily},
+  title        = {DouyinLiveRecorder},
+  url          = {https://github.com/ihmily/DouyinLiveRecorder},
+  license      = {MIT}
+}
+```
+
+### Key Upstream References
+- Upstream DouyinLiveRecorder: https://github.com/ihmily/DouyinLiveRecorder
+- `wx_channels_download` (`v261106` MCP & Docker docs): https://github.com/ltaoo/wx_channels_download/releases/tag/v261106
+
+---
+
+## License
+
+This project is licensed under the **[MIT License](LICENSE)** (original upstream copyright © 2025 Hmily, with extensions by contributors to this repository).
+
+- Third-party tools and binaries referenced or fetched at container build time (such as **FFmpeg**, **rclone**, **LinuxServer.io Webtop**, **wx_channels_download**, and the official Linux WeChat package) are not stored in this repository and remain governed by their respective licenses and terms.
+- This software is intended for personal archiving, learning, and technical research. Please comply with applicable laws, platform terms of service, and content copyrights when recording streams.

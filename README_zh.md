@@ -304,8 +304,45 @@ https://live.douyin.com/745964462470
 
 ---
 
-## 致谢与协议
+## 致谢
 
-- 基于 **[ihmily/DouyinLiveRecorder](https://github.com/ihmily/DouyinLiveRecorder)** 开发（相关项目：[StreamCap](https://github.com/ihmily/StreamCap)、[streamget](https://github.com/ihmily/streamget)）。
-- 微信视频号录制能力对接 **[ltaoo/wx_channels_download](https://github.com/ltaoo/wx_channels_download)**。
-- 本项目遵循 [MIT License](LICENSE) 开源协议。
+本项目的实现离不开以下开源项目与社区贡献者的支持：
+
+- **[ihmily/DouyinLiveRecorder](https://github.com/ihmily/DouyinLiveRecorder)** — 由 [Hmily](https://github.com/ihmily) 及社区贡献者维护的上游多平台直播录制核心（相关项目：[StreamCap](https://github.com/ihmily/StreamCap)、[streamget](https://github.com/ihmily/streamget)）。
+- **[ltaoo/wx_channels_download](https://github.com/ltaoo/wx_channels_download)** — NAS 模式下微信视频号直播发现与 Streamable HTTP MCP 下载任务所依赖的上游下载器项目。
+- **核心开源工具与依赖库**：[FFmpeg](https://ffmpeg.org/)（拉流录制、转封装与 `ffprobe` 媒体校验）、[rclone](https://rclone.org/)（幂等云盘投递）、[LinuxServer.io Webtop](https://github.com/linuxserver/docker-webtop)（视频号桌面侧车基础镜像）、[httpx](https://www.python-httpx.org/)、[Requests](https://requests.readthedocs.io/)、[Loguru](https://github.com/Delgan/loguru) 与 [PyCryptodome](https://www.pycryptodome.org/)。
+
+---
+
+## 引用与参考
+
+如果您在文档、文章或二次开发项目中引用了本仓库，欢迎同时标注本项目与上游仓库：
+
+```bibtex
+@software{yuesh1_douyinliverecorder,
+  author       = {yuesh1 and Hmily and {DouyinLiveRecorder Contributors}},
+  title        = {DouyinLiveRecorder: Multi-Platform Live Stream Recorder with Web Dashboard, NAS Archiving, and WeChat Channels Support},
+  url          = {https://github.com/yuesh1/DouyinLiveRecorder},
+  license      = {MIT}
+}
+
+@software{hmily_douyinliverecorder,
+  author       = {Hmily},
+  title        = {DouyinLiveRecorder},
+  url          = {https://github.com/ihmily/DouyinLiveRecorder},
+  license      = {MIT}
+}
+```
+
+### 主要上游参考
+- 上游项目 DouyinLiveRecorder：https://github.com/ihmily/DouyinLiveRecorder
+- `wx_channels_download`（`v261106` 发布版与 MCP / Docker 文档）：https://github.com/ltaoo/wx_channels_download/releases/tag/v261106
+
+---
+
+## 开源许可
+
+本项目基于 **[MIT License](LICENSE)** 开源（原上游版权归 © 2025 Hmily 所有，二次开发与扩展部分由本仓库贡献者维护）。
+
+- 构建容器时外部拉取或引用的第三方软件与组件（如 **FFmpeg**、**rclone**、**LinuxServer.io Webtop**、**wx_channels_download** 及官方 Linux 微信安装包）并未保存在本仓库中，其使用仍受各自原有开源许可或服务条款约束。
+- 本项目仅供个人归档、学习与技术研究使用，请在使用过程中遵守相关法律法规、平台服务协议及内容版权规定。
