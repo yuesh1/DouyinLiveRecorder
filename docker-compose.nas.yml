@@ -3,10 +3,13 @@ services:
     build: .
     image: douyin-live-recorder:nas
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
       NAS_RECORDER_CONFIG: /app/config/nas-recorder.json
       NAS_EXTERNAL_SYNC: ${NAS_EXTERNAL_SYNC:-1}
       NAS_HOST_RECORDINGS_DIR: ${NAS_RECORDINGS_DIR:-./downloads}
+      DASHBOARD_USERNAME: ${DASHBOARD_USERNAME:-}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-}
       TERM: xterm-256color
       TZ: ${NAS_TIMEZONE:-Asia/Shanghai}
     tty: true

@@ -186,9 +186,11 @@ For structured production deployment (`/opt/docker/...` layout, `deploy.sh`, and
 When enabled (`[Web控制台]` in [config/config.ini](config/config.ini)), the dashboard listens on `0.0.0.0:8721` by default (loopback `127.0.0.1:8721` in `docker-compose.nas.yml`).
 
 ### Dashboard Capabilities
-- **Live Monitor**: View active recordings, monitoring count, and runtime status.
+- **Live Monitor**: View active recordings with real-time write bitrate, recorded size, stall-reconnect count, remaining disk space, and runtime status.
 - **Room Management**: Add new rooms, edit anchor names/quality, pause or resume individual rooms (toggles `#` prefix), delete or batch-delete rooms — all applied live without restarting.
+- **Cookie Health Panel**: Active probing (e.g., Bilibili `/x/web-interface/nav`) + passive consecutive-error monitoring across configured platforms, with state-transition push alerts.
 - **Recording History**: Browse archived/downloaded recordings and play them directly in the browser with seeking support.
+- **Optional Login Auth**: Enable by setting `DASHBOARD_PASSWORD` (or `[Web控制台] Web控制台密码`). Uses persisted credential-fingerprinted Bearer sessions, brute-force lockout, and CSRF-safe `HttpOnly; SameSite=Lax` cookie fallback strictly limited to read-only `/api/video/*` playback.
 - **NAS & WeChat Channels Panel** *(NAS mode)*: Edit `output_folder`, `wechat_url`, and `wechat_poll_seconds`, trigger safe idle-restart to apply changes, and manage `@finder` WeChat Channels accounts.
 
 <details>
@@ -196,8 +198,12 @@ When enabled (`[Web控制台]` in [config/config.ini](config/config.ini)), the d
 
 | Method | Endpoint | Description |
 | --- | --- | --- |
-| `GET` | `/api/status` | Service status, monitoring count, NAS/WeChat feature flags |
-| `GET` | `/api/live` | Currently active recording sessions |
+| `GET` | `/api/auth/status` | Check whether dashboard authentication is enabled and active |
+| `POST` | `/api/auth/login` | Authenticate credentials and issue a 256-bit Bearer token + media Cookie |
+| `POST` | `/api/auth/logout` | Revoke active session token and clear media Cookie |
+| `GET` | `/api/status` | Service status, monitoring count, disk status, cookie alert count, feature flags |
+| `GET` | `/api/live` | Currently active recording sessions (with live bitrate, size, stall restarts) |
+| `GET` | `/api/cookies/health` | Per-platform Cookie health status (never exposes raw cookie strings) |
 | `GET` | `/api/config` | Sanitized config overview (secrets redacted; hidden in NAS settings mode) |
 | `GET` | `/api/rooms` | List rooms from `URL_config.ini` |
 | `POST` | `/api/rooms` | Add a room (`url`, optional `anchor`, `quality`) |
@@ -206,7 +212,7 @@ When enabled (`[Web控制台]` in [config/config.ini](config/config.ini)), the d
 | `DELETE` | `/api/rooms` | Remove a room |
 | `DELETE` | `/api/rooms/batch` | Batch-delete multiple rooms |
 | `GET` | `/api/recordings` | List recorded media files |
-| `GET` | `/api/video/<path>` | Stream a recording (supports HTTP `Range` requests) |
+| `GET` / `HEAD` | `/api/video/<path>` | Stream a recording (supports HTTP `Range` requests) |
 | `GET` | `/api/nas/status` | NAS archive queue and delivery status *(NAS mode)* |
 | `GET` / `POST` | `/api/nas/settings` | Read or save editable NAS settings *(NAS mode)* |
 | `POST` | `/api/nas/settings/apply` | Apply saved NAS settings on idle restart *(NAS mode)* |
@@ -229,10 +235,10 @@ https://live.douyin.com/745964462470
 ```
 
 ### Main Config (`config/config.ini`)
-- `[录制设置]` — Output path, folder structure, format (**`ts` is strongly recommended** to prevent file corruption on unexpected shutdowns), segmentation, auto `.mp4` remux, H.264 re-encoding, proxy settings, loop interval.
-- `[推送配置]` — Notification channels (`微信|钉钉|tg|邮箱|bark|ntfy|pushplus`) and custom templates.
+- `[录制设置]` — Output path, folder structure, format (**`ts` is strongly recommended** to prevent file corruption on unexpected shutdowns), segmentation, auto `.mp4` remux, H.264 re-encoding, disk space redline threshold, proxy settings, loop interval.
+- `[推送配置]` — Notification channels (`微信|钉钉|tg|邮箱|bark|ntfy|pushplus`) and custom templates (also receives disk redline & Cookie health transition alerts).
 - `[WebDAV]` — Auto-upload finished files to WebDAV (automatically disabled in NAS archive mode).
-- `[Web控制台]` — Enable/disable dashboard, listen host, and port.
+- `[Web控制台]` — Enable/disable dashboard, listen host/port, and optional login username/password (disabled when password is empty).
 - `[Cookie]` / `[Authorization]` / `[账号密码]` — Platform authentication credentials (shipped blank in repository templates).
 
 ### NAS Config (`nas-recorder.json`)
@@ -242,6 +248,8 @@ See [nas-recorder.example.json](nas-recorder.example.json) for the JSON schema (
 
 | Variable | Scope | Description |
 | --- | --- | --- |
+| `DASHBOARD_USERNAME` | App | Optional Web Dashboard login username (default: `admin`) |
+| `DASHBOARD_PASSWORD` | App | Optional Web Dashboard login password; enables authentication when non-empty |
 | `NAS_RECORDER_CONFIG` | App | Path to `nas-recorder.json`; enables NAS archive mode when set |
 | `NAS_EXTERNAL_SYNC` | App | Set to `1` to disable in-app rclone/WebDAV uploads and let an external NAS sync tool upload `ready/` |
 | `NAS_HOST_RECORDINGS_DIR` | App | Host path displayed in the Web Dashboard as the sync root (`<path>/ready`) |
@@ -260,7 +268,7 @@ See [nas-recorder.example.json](nas-recorder.example.json) for the JSON schema (
 ```text
 .
 ├── main.py                         # Main watcher, FFmpeg recorder, WebDAV & lifecycle entrypoint
-├── msg_push.py                     # Multi-channel live status notifications
+├── msg_push.py                     # Multi-channel live status & system alert notifications
 ├── demo.py                         # Module-level smoke test harness
 ├── ffmpeg_install.py               # FFmpeg helper installer
 ├── config/
@@ -270,6 +278,10 @@ See [nas-recorder.example.json](nas-recorder.example.json) for the JSON schema (
 │   └── index.html                  # Web Dashboard frontend UI
 ├── src/
 │   ├── dashboard.py                # HTTP server, REST API & Range video streaming
+│   ├── dashboard_auth.py           # Optional login auth, fingerprinted sessions & CSRF-safe playback
+│   ├── shutdown.py                 # Graceful SIGTERM/SIGINT shutdown & orphan FFmpeg guard
+│   ├── watchdog.py                 # Stall stream watchdog, live bitrate & mid-recording disk guard
+│   ├── cookie_health.py            # Active + passive Cookie health monitor & transition alerting
 │   ├── nas_archive.py              # Durable NAS archiver (ffprobe + hardlink + SQLite WAL + rclone)
 │   ├── nas_recording.py            # Native FFmpeg output hand-off to NasArchive
 │   ├── nas_settings.py             # Validated web-editable NAS settings
@@ -281,6 +293,7 @@ See [nas-recorder.example.json](nas-recorder.example.json) for the JSON schema (
 │   ├── proxy.py                    # System proxy detection
 │   ├── http_clients/               # Sync and async HTTP clients
 │   └── javascript/                 # Platform JS signing helpers
+├── tests/                          # Unit & HTTP integration tests (shutdown, watchdog, cookie, auth)
 ├── deploy/
 │   └── wechat/
 │       ├── build-amd64.sh          # Pinned amd64 WeChat Channels sidecar image builder

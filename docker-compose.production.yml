@@ -3,6 +3,7 @@ services:
     image: douyin-live-recorder:latest
     container_name: douyin-live-recorder
     restart: always
+    stop_grace_period: 30s
     build: .
     environment:
       TZ: Asia/Shanghai

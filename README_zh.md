@@ -186,9 +186,11 @@ docker compose up -d --build
 在 [config/config.ini](config/config.ini) 的 `[Web控制台]` 区域启用后，默认监听 `0.0.0.0:8721`（NAS Compose 默认绑定 `127.0.0.1:8721`）。
 
 ### 面板功能
-- **实时监控**：查看当前监控总数、正在录制的直播间及运行状态。
+- **实时监控**：查看监控总数、正在录制的直播间、实时写入码率、已录体积、假死重连次数及磁盘剩余空间。
 - **监控列表管理**：支持新增直播间、编辑主播昵称与画质、单条暂停/恢复（自动切换 `#` 注释）、删除与批量删除，修改实时生效无需重启。
+- **Cookie 健康状态**：支持主动探活（如 B 站 `/x/web-interface/nav`）与全平台被动连续报错检测，状态异常/恢复时自动推送告警。
 - **录制历史回放**：在线浏览并直接播放已录制的视频/音频文件，支持进度条拖拽。
+- **可选登录鉴权**：设置 `DASHBOARD_PASSWORD`（或 `[Web控制台] Web控制台密码`）后自动启用；支持凭据指纹绑定的持久化 Bearer 会话、防爆破锁定，以及仅限只读 `/api/video/*` 播放的零 CSRF 面 `HttpOnly; SameSite=Lax` Cookie。
 - **NAS 与视频号面板** *（NAS 模式）*：在线修改成品子目录（`output_folder`）、视频号服务地址与检测间隔，支持空闲时一键重启应用；支持增删及启停视频号 `@finder` 监控账号。
 
 <details>
@@ -196,8 +198,12 @@ docker compose up -d --build
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/api/status` | 服务运行状态、监控数量与 NAS/视频号功能开关 |
-| `GET` | `/api/live` | 当前正在录制的会话列表 |
+| `GET` | `/api/auth/status` | 查询控制台鉴权开关与当前登录态 |
+| `POST` | `/api/auth/login` | 校验用户名/密码并签发 256-bit Bearer 令牌及播放 Cookie |
+| `POST` | `/api/auth/logout` | 注销当前会话并清除播放 Cookie |
+| `GET` | `/api/status` | 服务运行状态、监控数量、磁盘余量/熔断状态、Cookie 告警数与功能开关 |
+| `GET` | `/api/live` | 当前正在录制的会话列表（含实时码率、体积与假死重连次数） |
+| `GET` | `/api/cookies/health` | 各已配置平台 Cookie 健康快照（绝不暴露原始 Cookie） |
 | `GET` | `/api/config` | 脱敏后的配置概览（敏感字段自动过滤；NAS 设置模式下隐藏） |
 | `GET` | `/api/rooms` | 获取 `URL_config.ini` 中的直播间列表 |
 | `POST` | `/api/rooms` | 新增直播间（`url`、可选 `anchor` 与 `quality`） |
@@ -206,7 +212,7 @@ docker compose up -d --build
 | `DELETE` | `/api/rooms` | 删除单个直播间 |
 | `DELETE` | `/api/rooms/batch` | 批量删除多个直播间 |
 | `GET` | `/api/recordings` | 获取已录制的媒体文件列表 |
-| `GET` | `/api/video/<path>` | 视频/音频文件流式播放（支持 HTTP `Range` 请求） |
+| `GET` / `HEAD` | `/api/video/<path>` | 视频/音频文件流式播放（支持 HTTP `Range` 请求） |
 | `GET` | `/api/nas/status` | 查看 NAS 归档队列与投递状态 *（NAS 模式）* |
 | `GET` / `POST` | `/api/nas/settings` | 读取或保存网页可编辑的 NAS 设置 *（NAS 模式）* |
 | `POST` | `/api/nas/settings/apply` | 在空闲时安全重启以应用 NAS 设置 *（NAS 模式）* |
@@ -229,10 +235,10 @@ https://live.douyin.com/745964462470
 ```
 
 ### 主配置文件（`config/config.ini`）
-- `[录制设置]`：保存路径、目录分类方式、视频格式（**强烈推荐使用 `ts`**，避免异常中断损坏文件）、分段录制、自动转 `mp4` / H.264、代理与循环间隔。
-- `[推送配置]`：通知渠道（`微信|钉钉|tg|邮箱|bark|ntfy|pushplus`）及自定义消息模板。
+- `[录制设置]`：保存路径、目录分类方式、视频格式（**强烈推荐使用 `ts`**，避免异常中断损坏文件）、分段录制、自动转 `mp4` / H.264、磁盘剩余空间红线阈值、代理与循环间隔。
+- `[推送配置]`：通知渠道（`微信|钉钉|tg|邮箱|bark|ntfy|pushplus`）及自定义消息模板（同时接收磁盘红线与 Cookie 健康状态跃迁告警）。
 - `[WebDAV]`：录制完成后自动上传至 WebDAV（启用 NAS 归档模式时会自动禁用）。
-- `[Web控制台]`：控制台开关、监听地址与端口。
+- `[Web控制台]`：控制台开关、监听地址与端口，以及可选登录用户名/密码（密码留空时不启用鉴权）。
 - `[Cookie]` / `[Authorization]` / `[账号密码]`：各平台认证凭据（仓库默认仅提供空白模板）。
 
 ### NAS 配置文件（`nas-recorder.json`）
@@ -242,6 +248,8 @@ https://live.douyin.com/745964462470
 
 | 环境变量 | 作用域 | 说明 |
 | --- | --- | --- |
+| `DASHBOARD_USERNAME` | 应用进程 | 可选 Web 控制台登录用户名（默认 `admin`） |
+| `DASHBOARD_PASSWORD` | 应用进程 | 可选 Web 控制台登录密码；非空时启用鉴权 |
 | `NAS_RECORDER_CONFIG` | 应用进程 | `nas-recorder.json` 路径；设置后启用 NAS 归档模式 |
 | `NAS_EXTERNAL_SYNC` | 应用进程 | 设为 `1` 时关闭内置 rclone/WebDAV 上传，交由外部 NAS 同步任务上传 `ready/` |
 | `NAS_HOST_RECORDINGS_DIR` | 应用进程 | 面板中显示的宿主机同步根目录路径（`<路径>/ready`） |
@@ -260,7 +268,7 @@ https://live.douyin.com/745964462470
 ```text
 .
 ├── main.py                         # 主程序：循环值守、FFmpeg 录制、WebDAV 与生命周期调度
-├── msg_push.py                     # 多渠道开播/关播消息推送
+├── msg_push.py                     # 多渠道开播/关播及系统健康告警推送
 ├── demo.py                         # 模块级冒烟测试脚本
 ├── ffmpeg_install.py               # FFmpeg 辅助安装脚本
 ├── config/
@@ -270,6 +278,10 @@ https://live.douyin.com/745964462470
 │   └── index.html                  # Web 控制台前端页面
 ├── src/
 │   ├── dashboard.py                # 控制台 HTTP 服务、REST API 与 Range 视频流服务
+│   ├── dashboard_auth.py           # 可选登录鉴权、凭据指纹持久化会话与零 CSRF 播放
+│   ├── shutdown.py                 # SIGTERM/SIGINT 优雅停机与孤儿 FFmpeg 防护
+│   ├── watchdog.py                 # 假死流看门狗、实时码率统计与录制中磁盘红线护栏
+│   ├── cookie_health.py            # 主动+被动 Cookie 健康检测与状态跃迁告警
 │   ├── nas_archive.py              # NAS 归档核心（ffprobe 校验 + 硬链接发布 + SQLite WAL + rclone）
 │   ├── nas_recording.py            # 原生 FFmpeg 录制成品交接模块
 │   ├── nas_settings.py             # 网页可编辑 NAS 设置校验与持久化
@@ -281,6 +293,7 @@ https://live.douyin.com/745964462470
 │   ├── proxy.py                    # 系统代理检测
 │   ├── http_clients/               # 同步与异步 HTTP 客户端
 │   └── javascript/                 # 部分平台的 JS 签名脚本
+├── tests/                          # 单元与 HTTP 集成测试（停机、看门狗、Cookie、鉴权）
 ├── deploy/
 │   └── wechat/
 │       ├── build-amd64.sh          # 固定版本的 amd64 视频号侧车镜像构建脚本

@@ -16,7 +16,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Tuple
 from urllib.parse import urlparse, unquote
 
 if TYPE_CHECKING:
+    from .cookie_health import CookieHealthMonitor
+    from .dashboard_auth import DashboardAuth
     from .nas_archive import NasArchive
+    from .watchdog import DiskGuard
     from .wechat_recorder import WechatRecorder
 
 
@@ -50,6 +53,9 @@ class DashboardState:
     wx_recorder: WechatRecorder | None = None
     nas_settings: Any | None = None
     nas_apply_settings: Callable[[], Any] | None = None
+    disk_guard: DiskGuard | None = None
+    cookie_monitor: CookieHealthMonitor | None = None
+    auth: DashboardAuth | None = None
 
     def read_config(self) -> Dict[str, Dict[str, str]]:
         parser = configparser.RawConfigParser()
@@ -300,6 +306,7 @@ class DashboardState:
                 continue
             session = session_copy.get(record_name, {})
             duration = max(0, int((now - start_time).total_seconds()))
+            bytes_written = int(session.get("bytes_written") or 0)
             live_rooms.append({
                 "record_name": record_name,
                 "anchor_name": session.get("anchor_name") or record_name.split(" ", maxsplit=1)[-1],
@@ -309,6 +316,9 @@ class DashboardState:
                 "live_url": session.get("record_url", ""),
                 "start_time": start_time.isoformat(),
                 "duration": duration,
+                "bitrate": session.get("bitrate", ""),
+                "size_mb": round(bytes_written / (1024 * 1024), 2) if bytes_written > 0 else 0.0,
+                "stall_restarts": int(session.get("stall_restarts") or 0),
             })
         live_rooms.sort(key=lambda item: item["record_name"])
         return live_rooms
@@ -465,14 +475,62 @@ class ThreadedHTTPServer(ThreadingMixIn, TCPServer):
 
 class DashboardRequestHandler(SimpleHTTPRequestHandler):
     server_version = "DouyinLiveRecorderDashboard/1.0"
+    _PUBLIC_API_PATHS = frozenset({"/api/auth/status", "/api/auth/login", "/api/auth/logout"})
 
     def __init__(self, *args, state: DashboardState, static_dir: Path, **kwargs):
         self.state = state
         self.static_dir = static_dir
+        self._pending_cookies: List[str] = []
         super().__init__(*args, directory=str(static_dir), **kwargs)
+
+    def _is_secure_request(self) -> bool:
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        return proto == "https"
+
+    def _require_auth(self, method: str, path: str) -> bool:
+        auth = self.state.auth
+        if auth is None or not auth.enabled:
+            return True
+        if not path.startswith("/api/") or path in self._PUBLIC_API_PATHS:
+            return True
+        ok, bearer, needs_sync = auth.authenticate_request(method, path, self.headers)
+        if not ok:
+            self._json_response({"error": "未认证：请先登录", "auth_required": True}, status=401)
+            return False
+        if needs_sync and bearer:
+            ttl = auth.remaining_ttl(bearer)
+            if ttl > 0:
+                self._pending_cookies.append(
+                    auth.build_set_cookie_header(bearer, ttl, secure=self._is_secure_request())
+                )
+        return True
+
+    def do_HEAD(self):
+        parsed = urlparse(self.path)
+        if not self._require_auth("HEAD", parsed.path):
+            return
+        if parsed.path.startswith("/api/video/"):
+            video_path = unquote(parsed.path[11:])
+            return self._serve_video(video_path, head_only=True)
+        return super().do_HEAD()
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        if not self._require_auth("GET", parsed.path):
+            return
+
+        # 鉴权状态
+        if parsed.path == "/api/auth/status":
+            auth = self.state.auth
+            enabled = bool(auth and auth.enabled)
+            authenticated = True
+            if enabled:
+                authenticated, _, _ = auth.authenticate_request("GET", "/api/status", self.headers)
+            return self._json_response({
+                "enabled": enabled,
+                "authenticated": authenticated,
+                "username": auth.username if enabled else "",
+            })
 
         # API 路由
         if parsed.path == "/api/config":
@@ -498,13 +556,22 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 return self._json_response({"error": str(exc)}, status=400)
         if parsed.path == "/api/live":
             return self._json_response({"live": self.state.list_live_rooms()})
+        if parsed.path == "/api/cookies/health":
+            health = self.state.cookie_monitor.snapshot() if self.state.cookie_monitor is not None else {}
+            return self._json_response({"cookies": health})
         if parsed.path == "/api/status":
+            disk_guard = self.state.disk_guard
+            cookie_monitor = self.state.cookie_monitor
             return self._json_response({
                 "monitoring": self.state.monitoring_getter(),
                 "nas_enabled": self.state.nas_archive is not None,
                 "wx_enabled": self.state.wx_recorder is not None,
                 "nas_settings_available": self.state.nas_settings is not None,
-                "timestamp": datetime.datetime.now().isoformat()
+                "auth_enabled": bool(self.state.auth and self.state.auth.enabled),
+                "disk_paused": bool(disk_guard and disk_guard.is_paused),
+                "disk_free_gb": disk_guard.last_free_gb if disk_guard is not None else None,
+                "cookie_alerts": cookie_monitor.alert_count() if cookie_monitor is not None else 0,
+                "timestamp": datetime.datetime.now().isoformat(),
             })
         if parsed.path == "/api/recordings":
             return self._json_response({"recordings": self.state.list_recordings()})
@@ -518,10 +585,42 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
+        if not self._require_auth("POST", parsed.path):
+            return
         try:
             payload = self._read_json_body()
         except ValueError:
             return self._json_response({"error": "JSON格式错误"}, status=400)
+
+        if parsed.path == "/api/auth/login":
+            auth = self.state.auth
+            if auth is None or not auth.enabled:
+                return self._json_response({"ok": True, "enabled": False, "token": ""})
+            token, error, status = auth.login(
+                str(payload.get("username") or ""),
+                str(payload.get("password") or ""),
+            )
+            if token is None:
+                return self._json_response({"error": error}, status=status)
+            ttl = auth.remaining_ttl(token)
+            self._pending_cookies.append(
+                auth.build_set_cookie_header(token, ttl, secure=self._is_secure_request())
+            )
+            return self._json_response({"ok": True, "enabled": True, "token": token, "username": auth.username})
+
+        if parsed.path == "/api/auth/logout":
+            auth = self.state.auth
+            if auth is not None and auth.enabled:
+                bearer = auth.extract_bearer_token(self.headers)
+                cookie_tok = auth.extract_cookie_token(self.headers)
+                if bearer:
+                    auth.revoke(bearer)
+                if cookie_tok and cookie_tok != bearer:
+                    auth.revoke(cookie_tok)
+                self._pending_cookies.append(
+                    auth.build_clear_cookie_header(secure=self._is_secure_request())
+                )
+            return self._json_response({"ok": True})
 
         if parsed.path == "/api/wx/rooms":
             return self._update_wx_room(payload, "add")
@@ -570,6 +669,8 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
 
     def do_DELETE(self):
         parsed = urlparse(self.path)
+        if not self._require_auth("DELETE", parsed.path):
+            return
         try:
             payload = self._read_json_body()
         except ValueError:
@@ -643,6 +744,9 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
+        for cookie_value in self._pending_cookies:
+            self.send_header("Set-Cookie", cookie_value)
+        self._pending_cookies.clear()
         super().end_headers()
 
     def _json_response(self, data: Dict[str, Any], status: int = 200):
@@ -653,7 +757,7 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _serve_video(self, video_path: str):
+    def _serve_video(self, video_path: str, *, head_only: bool = False):
         """提供视频文件流服务，支持范围请求"""
         if not self.state.download_dir:
             self.send_error(404, "Download directory not configured")
@@ -694,17 +798,18 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                     self.send_header("Accept-Ranges", "bytes")
                     self.end_headers()
 
-                    # 发送部分文件内容
-                    with open(full_path, 'rb') as f:
-                        f.seek(start)
-                        remaining = length
-                        while remaining > 0:
-                            chunk_size = min(8192, remaining)
-                            chunk = f.read(chunk_size)
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
-                            remaining -= len(chunk)
+                    if not head_only:
+                        # 发送部分文件内容
+                        with open(full_path, 'rb') as f:
+                            f.seek(start)
+                            remaining = length
+                            while remaining > 0:
+                                chunk_size = min(8192, remaining)
+                                chunk = f.read(chunk_size)
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                                remaining -= len(chunk)
                 else:
                     self.send_error(400, "Invalid Range header")
             else:
@@ -715,13 +820,14 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 self.send_header("Accept-Ranges", "bytes")
                 self.end_headers()
 
-                # 发送完整文件
-                with open(full_path, 'rb') as f:
-                    while True:
-                        chunk = f.read(8192)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
+                if not head_only:
+                    # 发送完整文件
+                    with open(full_path, 'rb') as f:
+                        while True:
+                            chunk = f.read(8192)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
 
         except (IOError, OSError) as e:
             if self.state.logger:

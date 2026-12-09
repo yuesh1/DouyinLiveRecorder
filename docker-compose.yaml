@@ -15,4 +15,5 @@ services:
       - ./logs:/app/logs
       - ./backup_config:/app/backup_config
       - ./downloads:/app/downloads
+    stop_grace_period: 30s
     restart: always

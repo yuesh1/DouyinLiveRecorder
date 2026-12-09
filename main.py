@@ -32,11 +32,23 @@ import configparser
 import requests
 import httpx
 from src import spider, stream
+from src.cookie_health import CookieHealthMonitor
 from src.dashboard import DashboardServer, DashboardState
+from src.dashboard_auth import DashboardAuth
 from src.nas_recording import finalize_native_recording
 from src.proxy import ProxyDetector
+from src.shutdown import ShutdownCoordinator, stop_process_gracefully
 from src.utils import logger
 from src import utils
+from src.watchdog import (
+    DEFAULT_DISK_CHECK_INTERVAL,
+    DEFAULT_STALL_CHECK_INTERVAL,
+    DEFAULT_STALL_MAX_RESTARTS,
+    DEFAULT_STALL_MAX_ZERO_TICKS,
+    DiskGuard,
+    StallWatchdog,
+    measure_output_bytes,
+)
 from msg_push import (
     dingtalk, xizhi, tg_bot, send_email, bark, ntfy, server_chan, pushplus
 )
@@ -55,10 +67,18 @@ recording_lock = threading.Lock()
 recording_sessions_lock = threading.Lock()
 recording_sessions: dict[str, dict[str, Any]] = {}
 dashboard_server: DashboardServer | None = None
+dashboard_auth: DashboardAuth | None = None
 nas_archive = None
 wx_recorder = None
 nas_settings = None
 nas_restart_at: float | None = None
+shutdown_coordinator = ShutdownCoordinator()
+disk_guard = DiskGuard(logger=logger)
+cookie_monitor = CookieHealthMonitor(logger=logger)
+cookie_monitor_started = False
+stall_restarts_lock = threading.Lock()
+stall_restarts_by_url: dict[str, int] = {}
+stall_reconnect_urls: set[str] = set()
 error_count = 0
 pre_max_request = 10
 max_request_lock = threading.Lock()
@@ -111,7 +131,7 @@ webdav_settings = {
 
 def mark_recording_start(record_name: str, session_info: dict[str, Any] | None = None) -> bool:
     with recording_lock:
-        if nas_restart_at is not None:
+        if nas_restart_at is not None or shutdown_coordinator.is_shutting_down or disk_guard.is_paused:
             return False
         recording.add(record_name)
     if session_info:
@@ -142,6 +162,17 @@ def has_recording_tasks() -> bool:
         return bool(recording)
 
 
+def send_system_alert(title: str, content: str) -> None:
+    """Route system guardrail alerts (disk/cookie) through configured push channels."""
+    if not globals().get('live_status_push'):
+        return
+    threading.Thread(
+        target=push_message,
+        args=(title, "", content),
+        daemon=True,
+    ).start()
+
+
 def apply_nas_settings() -> None:
     def schedule_restart(settings: dict) -> None:
         global nas_restart_at
@@ -162,11 +193,31 @@ def apply_nas_settings() -> None:
     nas_settings.prepare_apply(schedule_restart)
 
 
-def signal_handler(_signal, _frame):
-    sys.exit(0)
+def perform_graceful_shutdown() -> None:
+    callbacks = []
+    if cookie_monitor_started:
+        callbacks.append(cookie_monitor.stop)
+    if wx_recorder is not None:
+        callbacks.append(wx_recorder.stop)
+    if nas_archive is not None:
+        callbacks.append(nas_archive.stop)
+    if dashboard_server is not None:
+        callbacks.append(dashboard_server.stop)
+    shutdown_coordinator.wait_and_cleanup(
+        stop_callbacks=tuple(callbacks),
+        logger=logger,
+    )
+
+
+def signal_handler(sig_num, _frame):
+    global exit_recording
+    sig_name = signal.Signals(sig_num).name if sig_num in signal.Signals._value2member_map_ else str(sig_num)
+    exit_recording = True
+    shutdown_coordinator.request_shutdown(f"signal:{sig_name}")
 
 
 signal.signal(signal.SIGTERM, signal_handler)
+signal.signal(signal.SIGINT, signal_handler)
 
 
 def start_webdav_worker() -> None:
@@ -630,44 +681,58 @@ def clear_record_info(record_name: str, record_url: str) -> None:
 
 
 def direct_download_stream(source_url: str, save_path: str, record_name: str, live_url: str, platform: str) -> bool:
-    try:
-        with open(save_path, 'wb') as f:
-            client = httpx.Client(timeout=None)
+    with shutdown_coordinator.track_worker():
+        interrupted = False
+        try:
+            with open(save_path, 'wb') as f:
+                client = httpx.Client(timeout=None)
 
-            headers = {}
-            header_params = get_record_headers(platform, live_url)
-            if header_params:
-                key, value = header_params.split(":", 1)
-                headers[key] = value
+                headers = {}
+                header_params = get_record_headers(platform, live_url)
+                if header_params:
+                    key, value = header_params.split(":", 1)
+                    headers[key] = value
 
-            with client.stream('GET', source_url, headers=headers, follow_redirects=True) as response:
-                if response.status_code != 200:
-                    logger.error(f"请求直播流失败，状态码: {response.status_code}")
-                    return False
-
-                downloaded = 0
-                chunk_size = 1024 * 16
-
-                for chunk in response.iter_bytes(chunk_size):
-                    if live_url in url_comments or exit_recording:
-                        color_obj.print_colored(f"[{record_name}]录制时已被注释或请求停止,下载中断", color_obj.YELLOW)
-                        clear_record_info(record_name, live_url)
+                last_disk_check = time.monotonic()
+                with client.stream('GET', source_url, headers=headers, follow_redirects=True) as response:
+                    if response.status_code != 200:
+                        logger.error(f"请求直播流失败，状态码: {response.status_code}")
                         return False
 
-                    if chunk:
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                print()
-        with recording_sessions_lock:
-            session = recording_sessions.get(record_name, {})
-        if session.get('nas_platform'):
-            finish_nas_recording(save_path, session)
-        else:
-            schedule_webdav_upload(save_path)
-        return True
-    except Exception as e:
-        logger.error(f"FLV下载错误: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
-        return False
+                    downloaded = 0
+                    chunk_size = 1024 * 16
+
+                    for chunk in response.iter_bytes(chunk_size):
+                        if live_url in url_comments or exit_recording or shutdown_coordinator.is_shutting_down:
+                            color_obj.print_colored(f"[{record_name}]录制时已被注释或请求停止,下载中断", color_obj.YELLOW)
+                            interrupted = True
+                            break
+
+                        if chunk:
+                            f.write(chunk)
+                            downloaded += len(chunk)
+
+                        now_mono = time.monotonic()
+                        if now_mono - last_disk_check >= DEFAULT_DISK_CHECK_INTERVAL:
+                            last_disk_check = now_mono
+                            disk_dir = os.path.dirname(save_path) or record_root_dir
+                            if disk_guard.evaluate(disk_dir, disk_space_limit, mid_recording=True).action == "hard_stop":
+                                interrupted = True
+                                break
+                    print()
+            with recording_sessions_lock:
+                session = recording_sessions.get(record_name, {})
+            if session.get('nas_platform'):
+                finish_nas_recording(save_path, session)
+            elif not interrupted:
+                schedule_webdav_upload(save_path)
+            if interrupted:
+                clear_record_info(record_name, live_url)
+                return False
+            return True
+        except Exception as e:
+            logger.error(f"FLV下载错误: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
+            return False
 
 
 def finish_nas_recording(output: str, session: dict[str, Any], *, convert: bool = False) -> None:
@@ -684,87 +749,132 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
     with recording_sessions_lock:
         session = recording_sessions.get(record_name, {})
     nas_recording = bool(session.get('nas_platform'))
-    process = subprocess.Popen(
-        ffmpeg_command, stdin=subprocess.PIPE, stderr=subprocess.STDOUT, startupinfo=get_startup_info(os_type)
-    )
+    disk_dir = os.path.dirname(save_file_path) or record_root_dir
 
-    subs_file_path = save_file_path.rsplit('.', maxsplit=1)[0]
-    subs_thread_name = f'subs_{Path(subs_file_path).name}'
-    if create_time_file and not split_video_by_time and '音频' not in save_type:
-        create_var[subs_thread_name] = threading.Thread(
-            target=generate_subtitles, args=(record_name, subs_file_path)
+    with shutdown_coordinator.track_worker():
+        process = subprocess.Popen(
+            ffmpeg_command, stdin=subprocess.PIPE, stderr=subprocess.STDOUT, startupinfo=get_startup_info(os_type)
         )
-        create_var[subs_thread_name].daemon = True
-        create_var[subs_thread_name].start()
+        shutdown_coordinator.register_process(process)
+        try:
+            subs_file_path = save_file_path.rsplit('.', maxsplit=1)[0]
+            subs_thread_name = f'subs_{Path(subs_file_path).name}'
+            if create_time_file and not split_video_by_time and '音频' not in save_type:
+                create_var[subs_thread_name] = threading.Thread(
+                    target=generate_subtitles, args=(record_name, subs_file_path)
+                )
+                create_var[subs_thread_name].daemon = True
+                create_var[subs_thread_name].start()
 
-    while process.poll() is None:
-        if record_url in url_comments or exit_recording:
-            color_obj.print_colored(f"[{record_name}]录制时已被注释,本条线程将会退出", color_obj.YELLOW)
-            if not nas_recording:
-                clear_record_info(record_name, record_url)
-            # process.terminate()
-            if os.name == 'nt':
-                if process.stdin:
-                    process.stdin.write(b'q')
-                    process.stdin.close()
+            watchdog = StallWatchdog(max_zero_ticks=DEFAULT_STALL_MAX_ZERO_TICKS)
+            last_stall_check = time.monotonic()
+            last_disk_check = last_stall_check
+            clean_exit_codes = (0, 255, -signal.SIGINT, -signal.SIGTERM) if os.name != 'nt' else (0, 255)
+
+            while process.poll() is None:
+                if record_url in url_comments or exit_recording or shutdown_coordinator.is_shutting_down:
+                    reason_text = "收到停机信号" if shutdown_coordinator.is_shutting_down else "录制时已被注释或请求停止"
+                    color_obj.print_colored(f"[{record_name}]{reason_text},正在优雅收尾 FFmpeg", color_obj.YELLOW)
+                    if not nas_recording:
+                        clear_record_info(record_name, record_url)
+                    stop_process_gracefully(process, is_windows=(os.name == 'nt'), logger=logger)
+                    if nas_recording and process.returncode in clean_exit_codes:
+                        finish_nas_recording(save_file_path, session, convert=True)
+                    if nas_recording:
+                        clear_record_info(record_name, record_url)
+                    return True
+
+                now_mono = time.monotonic()
+                if now_mono - last_stall_check >= DEFAULT_STALL_CHECK_INTERVAL:
+                    elapsed = now_mono - last_stall_check
+                    last_stall_check = now_mono
+                    total_bytes = measure_output_bytes(save_file_path)
+                    bitrate, stalled = watchdog.sample(total_bytes, elapsed)
+                    with recording_sessions_lock:
+                        if record_name in recording_sessions:
+                            recording_sessions[record_name]["bitrate"] = bitrate
+                            recording_sessions[record_name]["bytes_written"] = total_bytes
+                            with stall_restarts_lock:
+                                recording_sessions[record_name]["stall_restarts"] = stall_restarts_by_url.get(record_url, 0)
+                    if stalled:
+                        with stall_restarts_lock:
+                            restarts = stall_restarts_by_url.get(record_url, 0) + 1
+                            stall_restarts_by_url[record_url] = restarts
+                            can_fast_reconnect = restarts <= DEFAULT_STALL_MAX_RESTARTS
+                            if can_fast_reconnect:
+                                stall_reconnect_urls.add(record_url)
+                        logger.warning(
+                            f"[{record_name}] 假死流看门狗触发（连续无数据写入），正在优雅停止并"
+                            f"{f'快速重连 ({restarts}/{DEFAULT_STALL_MAX_RESTARTS})' if can_fast_reconnect else '达到单场重连上限，等待常规轮询'}"
+                        )
+                        stop_process_gracefully(process, is_windows=(os.name == 'nt'), logger=logger)
+                        if nas_recording and total_bytes > 0 and process.returncode in clean_exit_codes:
+                            finish_nas_recording(save_file_path, session, convert=True)
+                        mark_recording_stop(record_name)
+                        return False
+
+                if now_mono - last_disk_check >= DEFAULT_DISK_CHECK_INTERVAL:
+                    last_disk_check = now_mono
+                    disk_res = disk_guard.evaluate(disk_dir, disk_space_limit, mid_recording=True)
+                    if disk_res.action == "hard_stop":
+                        stop_process_gracefully(process, is_windows=(os.name == 'nt'), logger=logger)
+                        if nas_recording and process.returncode in clean_exit_codes:
+                            finish_nas_recording(save_file_path, session, convert=True)
+                        mark_recording_stop(record_name)
+                        return False
+
+                shutdown_coordinator.wait_stop(1.0)
+
+            return_code = process.returncode
+            stop_time = time.strftime('%Y-%m-%d %H:%M:%S')
+            if return_code == 0:
+                if not nas_recording and converts_to_mp4 and save_type == 'TS':
+                    if split_video_by_time:
+                        file_paths = utils.get_file_paths(os.path.dirname(save_file_path))
+                        prefix = os.path.basename(save_file_path).rsplit('_', maxsplit=1)[0]
+                        for path in file_paths:
+                            if prefix in path:
+                                threading.Thread(target=converts_mp4, args=(path, delete_origin_file)).start()
+                    else:
+                        threading.Thread(target=converts_mp4, args=(save_file_path, delete_origin_file)).start()
+                print(f"\n{record_name} {stop_time} 直播录制完成\n")
+
+                if script_command:
+                    logger.debug("开始执行脚本命令!")
+                    if "python" in script_command:
+                        params = [
+                            f'--record_name "{record_name}"',
+                            f'--save_file_path "{save_file_path}"',
+                            f'--save_type {save_type}',
+                            f'--split_video_by_time {split_video_by_time}',
+                            f'--converts_to_mp4 {converts_to_mp4}',
+                        ]
+                    else:
+                        params = [
+                            f'"{record_name.split(" ", maxsplit=1)[-1]}"',
+                            f'"{save_file_path}"',
+                            save_type,
+                            f'split_video_by_time:{split_video_by_time}',
+                            f'converts_to_mp4:{converts_to_mp4}'
+                        ]
+                    script_command = script_command.strip() + ' ' + ' '.join(params)
+                    run_script(script_command)
+                    logger.debug("脚本命令执行结束!")
+
+                save_type_upper = (save_type or '').upper()
+                upload_original = not (converts_to_mp4 and save_type_upper in {'TS', 'FLV', 'MKV'})
+                if nas_recording:
+                    finish_nas_recording(save_file_path, session, convert=True)
+                elif upload_original:
+                    schedule_webdav_upload(save_file_path)
+
             else:
-                process.send_signal(signal.SIGINT)
-            process.wait()
-            if nas_recording and process.returncode in (0, 255, -signal.SIGINT):
-                finish_nas_recording(save_file_path, session, convert=True)
-            if nas_recording:
-                clear_record_info(record_name, record_url)
-            return True
-        time.sleep(1)
+                color_obj.print_colored(f"\n{record_name} {stop_time} 直播录制出错,返回码: {return_code}\n", color_obj.RED)
 
-    return_code = process.returncode
-    stop_time = time.strftime('%Y-%m-%d %H:%M:%S')
-    if return_code == 0:
-        if not nas_recording and converts_to_mp4 and save_type == 'TS':
-            if split_video_by_time:
-                file_paths = utils.get_file_paths(os.path.dirname(save_file_path))
-                prefix = os.path.basename(save_file_path).rsplit('_', maxsplit=1)[0]
-                for path in file_paths:
-                    if prefix in path:
-                        threading.Thread(target=converts_mp4, args=(path, delete_origin_file)).start()
-            else:
-                threading.Thread(target=converts_mp4, args=(save_file_path, delete_origin_file)).start()
-        print(f"\n{record_name} {stop_time} 直播录制完成\n")
-
-        if script_command:
-            logger.debug("开始执行脚本命令!")
-            if "python" in script_command:
-                params = [
-                    f'--record_name "{record_name}"',
-                    f'--save_file_path "{save_file_path}"',
-                    f'--save_type {save_type}',
-                    f'--split_video_by_time {split_video_by_time}',
-                    f'--converts_to_mp4 {converts_to_mp4}',
-                ]
-            else:
-                params = [
-                    f'"{record_name.split(" ", maxsplit=1)[-1]}"',
-                    f'"{save_file_path}"',
-                    save_type,
-                    f'split_video_by_time:{split_video_by_time}',
-                    f'converts_to_mp4:{converts_to_mp4}'
-                ]
-            script_command = script_command.strip() + ' ' + ' '.join(params)
-            run_script(script_command)
-            logger.debug("脚本命令执行结束!")
-
-        save_type_upper = (save_type or '').upper()
-        upload_original = not (converts_to_mp4 and save_type_upper in {'TS', 'FLV', 'MKV'})
-        if nas_recording:
-            finish_nas_recording(save_file_path, session, convert=True)
-        elif upload_original:
-            schedule_webdav_upload(save_file_path)
-
-    else:
-        color_obj.print_colored(f"\n{record_name} {stop_time} 直播录制出错,返回码: {return_code}\n", color_obj.RED)
-
-    mark_recording_stop(record_name)
-    return False
+            mark_recording_stop(record_name)
+            return False
+        finally:
+            shutdown_coordinator.unregister_process(process)
 
 
 def clean_name(input_text):
@@ -1327,15 +1437,17 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     if not port_info.get("anchor_name", ''):
                         print(f'序号{count_variable} 网址内容获取失败,进行重试中...获取失败的地址是:{url_data}')
+                        cookie_monitor.record_outcome(platform, failed=True, error_hint="未获取到直播间信息")
                         with max_request_lock:
                             error_count += 1
                             error_window.append(1)
                     else:
+                        cookie_monitor.record_outcome(platform, failed=False)
                         anchor_name = clean_name(anchor_name)
                         record_name = f'序号{count_variable} {anchor_name}'
 
-                        if record_url in url_comments:
-                            print(f"[{anchor_name}]已被注释,本条线程将会退出")
+                        if record_url in url_comments or shutdown_coordinator.is_shutting_down:
+                            print(f"[{anchor_name}]已被注释或收到停机信号,本条线程将会退出")
                             clear_record_info(record_name, record_url)
                             return
 
@@ -1350,6 +1462,9 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                         push_at = datetime.datetime.today().strftime('%Y-%m-%d %H:%M:%S')
                         if port_info['is_live'] is False:
+                            with stall_restarts_lock:
+                                stall_restarts_by_url.pop(record_url, None)
+                                stall_reconnect_urls.discard(record_url)
                             print(f"\r{record_name} 等待直播... ")
 
                             if start_pushed:
@@ -1387,7 +1502,13 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                 start_pushed = True
 
                             if disable_record:
-                                time.sleep(push_check_seconds)
+                                if shutdown_coordinator.wait_stop(push_check_seconds):
+                                    return
+                                continue
+
+                            if disk_guard.is_paused:
+                                if shutdown_coordinator.wait_stop(30):
+                                    return
                                 continue
 
                             real_url = select_source_url(record_url, port_info)
@@ -1893,9 +2014,17 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                 except Exception as e:
                     logger.error(f"错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
+                    cookie_monitor.record_outcome(platform, failed=True, error_hint=str(e))
                     with max_request_lock:
                         error_count += 1
                         error_window.append(1)
+
+                if shutdown_coordinator.is_shutting_down:
+                    return
+
+                with stall_restarts_lock:
+                    fast_stall_reconnect = record_url in stall_reconnect_urls
+                    stall_reconnect_urls.discard(record_url)
 
                 num = random.randint(-5, 5) + delay_default
                 if num < 0:
@@ -1906,9 +2035,11 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                     x = x + 60
                     color_obj.print_colored("\r瞬时错误太多,延迟加60秒", color_obj.YELLOW)
 
+                if fast_stall_reconnect:
+                    x = 5
                 # 这里是.如果录制结束后,循环时间会暂时变成30s后检测一遍. 这样一定程度上防止主播卡顿造成少录
                 # 当30秒过后检测一遍后. 会回归正常设置的循环秒数
-                if record_finished:
+                elif record_finished:
                     count_time_end = time.time() - count_time
                     if count_time_end < 60:
                         x = 30
@@ -1918,11 +2049,12 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                     x = num
 
                 # 这里是正常循环
-                while x:
+                while x > 0:
                     x = x - 1
                     if loop_time:
                         print(f'\r{anchor_name}循环等待{x}秒 ', end="")
-                    time.sleep(1)
+                    if shutdown_coordinator.wait_stop(1):
+                        return
                 if loop_time:
                     print('\r检测直播间中...', end="")
         except Exception as e:
@@ -1930,7 +2062,8 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
             with max_request_lock:
                 error_count += 1
                 error_window.append(1)
-            time.sleep(2)
+            if shutdown_coordinator.wait_stop(2):
+                return
 
 
 def backup_file(file_path: str, backup_dir_path: str, limit_counts: int = 6) -> None:
@@ -2106,8 +2239,17 @@ if nas_config_path:
         logger.error(f'无法加载 NAS 配置 {nas_config_path}: {exc}')
         sys.exit(1)
 
+disk_guard.set_alert_callback(send_system_alert)
+cookie_monitor.set_alert_callback(send_system_alert)
+
 while True:
+    if shutdown_coordinator.is_shutting_down:
+        perform_graceful_shutdown()
+        sys.exit(0)
+
     if nas_restart_at is not None:
+        if cookie_monitor_started:
+            cookie_monitor.stop()
         time.sleep(max(0, nas_restart_at - time.monotonic()))
         os.execv(sys.executable, [sys.executable, *sys.argv])
 
@@ -2240,6 +2382,14 @@ while True:
     )
     web_console_host = read_config_value(config, 'Web控制台', 'Web控制台监听地址', "0.0.0.0").strip() or "0.0.0.0"
     web_console_port_str = read_config_value(config, 'Web控制台', 'Web控制台端口', 8721)
+    web_console_user = (
+        os.environ.get('DASHBOARD_USERNAME')
+        or read_config_value(config, 'Web控制台', 'Web控制台用户名', "admin")
+    ).strip() or "admin"
+    web_console_password = (
+        os.environ.get('DASHBOARD_PASSWORD')
+        or read_config_value(config, 'Web控制台', 'Web控制台密码', "")
+    ).strip()
     try:
         web_console_port = int(str(web_console_port_str).strip() or 8721)
     except ValueError:
@@ -2248,6 +2398,13 @@ while True:
         if not dashboard_server:
             static_dir = Path(script_path) / "dashboard"
             static_dir.mkdir(parents=True, exist_ok=True)
+            session_store_dir = nas_archive.state_dir if nas_archive is not None else Path(backup_dir)
+            dashboard_auth = DashboardAuth(
+                username=web_console_user,
+                password=web_console_password,
+                session_file=session_store_dir / "dashboard_sessions.json",
+                logger=logger,
+            )
             dashboard_state = DashboardState(
                 config_path=config_file,
                 url_config_path=url_config_file,
@@ -2266,6 +2423,9 @@ while True:
                 wx_recorder=wx_recorder,
                 nas_settings=nas_settings,
                 nas_apply_settings=apply_nas_settings if nas_settings else None,
+                disk_guard=disk_guard,
+                cookie_monitor=cookie_monitor,
+                auth=dashboard_auth,
             )
             dashboard_server = DashboardServer(dashboard_state, web_console_host, web_console_port, static_dir)
             dashboard_server.start()
@@ -2323,6 +2483,25 @@ while True:
     laixiu_cookie = read_config_value(config, 'Cookie', 'laixiu_cookie', '')
     picarto_cookie = read_config_value(config, 'Cookie', 'picarto_cookie', '')
 
+    cookie_monitor.sync_cookies({
+        '抖音直播': dy_cookie,
+        '快手直播': ks_cookie,
+        'TikTok直播': tiktok_cookie,
+        '虎牙直播': hy_cookie,
+        '斗鱼直播': douyu_cookie,
+        'YY直播': yy_cookie,
+        'B站直播': bili_cookie,
+        '小红书直播': xhs_cookie,
+        'SOOP': sooplive_cookie,
+        'Twitch直播': twitch_cookie,
+        'YouTube直播': youtube_cookie,
+        '淘宝直播': taobao_cookie,
+        '京东直播': jd_cookie,
+    })
+    if not cookie_monitor_started:
+        cookie_monitor.start()
+        cookie_monitor_started = True
+
     video_save_type_list = ("FLV", "MKV", "TS", "MP4", "MP3音频", "M4A音频", "MP3", "M4A")
     if video_save_type and video_save_type.upper() in video_save_type_list:
         video_save_type = video_save_type.upper()
@@ -2330,12 +2509,9 @@ while True:
         video_save_type = "TS"
 
     check_path = str(nas_archive.work_dir / 'native') if nas_archive else video_save_path or default_path
-    if utils.check_disk_capacity(check_path, show=first_run) < disk_space_limit:
-        exit_recording = True
-        if not has_recording_tasks():
-            logger.warning(f"Disk space remaining is below {disk_space_limit} GB. "
-                           f"Exiting program due to the disk space limit being reached.")
-            sys.exit(-1)
+    if first_run:
+        utils.check_disk_capacity(check_path, show=True)
+    disk_guard.evaluate(check_path, disk_space_limit, mid_recording=False)
 
 
     def contains_url(string: str) -> bool:
@@ -2551,4 +2727,6 @@ while True:
         t2.start()
         first_run = False
 
-    time.sleep(3)
+    if shutdown_coordinator.wait_stop(3):
+        perform_graceful_shutdown()
+        sys.exit(0)

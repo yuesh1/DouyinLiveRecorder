@@ -310,8 +310,12 @@
     <div>
         DouyinLiveRecorder 控制台
         <span id="runtime-status">加载中...</span>
+        <span id="disk-warning-badge" class="pill" style="display:none;background:rgba(248,113,113,0.2);color:var(--danger);margin-left:8px;">磁盘空间不足，已暂停新录</span>
     </div>
-    <button id="refresh-button" style="width:auto;padding:8px 16px;">立即刷新</button>
+    <div style="display:flex;gap:8px;align-items:center;">
+        <button id="refresh-button" style="width:auto;padding:8px 16px;">立即刷新</button>
+        <button id="logout-button" style="display:none;width:auto;padding:8px 14px;background:var(--muted);">退出登录</button>
+    </div>
 </header>
 <main>
     <!-- 标签页导航 -->
@@ -368,6 +372,10 @@
             </form>
         </section>
     </div>
+    <section id="cookie-health-section" hidden>
+        <h2>Cookie 健康状态</h2>
+        <div id="cookie-health-container" class="table-scroll"></div>
+    </section>
     <section id="nas-settings-section" hidden>
         <h2>fnOS 归档设置</h2>
         <p>fnOS 同步根目录：<strong id="nas-sync-path"></strong></p>
@@ -451,6 +459,27 @@
             <div class="modal-footer">
                 <button type="button" id="cancel-edit-btn" style="background:var(--muted);">取消</button>
                 <button type="submit">保存</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- 登录模态框（仅启用控制台鉴权时显示） -->
+<div id="login-modal" class="modal">
+    <div class="modal-content">
+        <div class="modal-header">登录 DouyinLiveRecorder 控制台</div>
+        <div id="login-alert"></div>
+        <form id="login-form">
+            <div>
+                <label for="login-username">用户名</label>
+                <input id="login-username" type="text" value="admin" autocomplete="username" required>
+            </div>
+            <div>
+                <label for="login-password">密码</label>
+                <input id="login-password" type="password" autocomplete="current-password" required>
+            </div>
+            <div class="modal-footer">
+                <button type="submit">登录</button>
             </div>
         </form>
     </div>
@@ -607,9 +636,59 @@
         }
     });
 
+    const AUTH_TOKEN_KEY = 'dlr_auth_token';
+    const diskWarningBadge = document.getElementById('disk-warning-badge');
+    const logoutButton = document.getElementById('logout-button');
+    const cookieHealthSection = document.getElementById('cookie-health-section');
+    const cookieHealthContainer = document.getElementById('cookie-health-container');
+    const loginModal = document.getElementById('login-modal');
+    const loginForm = document.getElementById('login-form');
+    const loginAlert = document.getElementById('login-alert');
+    let authRequired = false;
+
+    function getAuthToken() {
+        try {
+            return localStorage.getItem(AUTH_TOKEN_KEY) || '';
+        } catch {
+            return '';
+        }
+    }
+
+    function setAuthToken(token) {
+        try {
+            if (token) {
+                localStorage.setItem(AUTH_TOKEN_KEY, token);
+            } else {
+                localStorage.removeItem(AUTH_TOKEN_KEY);
+            }
+        } catch {
+            // 忽略隐私模式下 localStorage 写入失败。
+        }
+    }
+
+    function showLoginModal(message = '') {
+        authRequired = true;
+        if (message) {
+            setAlert(message, 'error', loginAlert);
+        } else {
+            loginAlert.innerHTML = '';
+        }
+        loginModal.classList.add('show');
+    }
+
     async function fetchJSON(path, options = {}) {
-        const response = await fetch(path, options);
+        const headers = new Headers(options.headers || {});
+        const token = getAuthToken();
+        if (token && !headers.has('Authorization')) {
+            headers.set('Authorization', `Bearer ${token}`);
+        }
+        const response = await fetch(path, { ...options, headers });
         const data = await response.json();
+        if (response.status === 401 && path !== '/api/auth/login') {
+            setAuthToken('');
+            showLoginModal(data.error || '请先登录控制台');
+            throw new Error(data.error || '未认证：请先登录');
+        }
         if (!response.ok) {
             throw new Error(data.error || '请求失败');
         }
@@ -621,7 +700,15 @@
             liveContainer.innerHTML = '<p>当前没有正在录制的直播。</p>';
             return;
         }
-        const rows = liveList.map(item => `
+        const rows = liveList.map(item => {
+            const metrics = [
+                item.bitrate ? escapeHTML(item.bitrate) : '—',
+                item.size_mb > 0 ? `${escapeHTML(item.size_mb)} MB` : ''
+            ].filter(Boolean).join(' · ');
+            const stallBadge = item.stall_restarts > 0
+                ? `<div class="muted">假死重连 ${escapeHTML(item.stall_restarts)} 次</div>`
+                : '';
+            return `
             <tr>
                 <td>
                     <div>${escapeHTML(item.anchor_name)}</div>
@@ -629,9 +716,14 @@
                 </td>
                 <td>${escapeHTML(item.quality || '未知')}</td>
                 <td>${formatDuration(item.duration)}</td>
+                <td>
+                    <div>${metrics || '—'}</div>
+                    ${stallBadge}
+                </td>
                 <td>${externalLink(item.live_url, '进入直播')}</td>
             </tr>
-        `).join('');
+        `;
+        }).join('');
         liveContainer.innerHTML = `
             <table>
                 <thead>
@@ -639,7 +731,48 @@
                         <th>主播</th>
                         <th>画质</th>
                         <th>已录制时长</th>
+                        <th>码率 / 体积</th>
                         <th>链接</th>
+                    </tr>
+                </thead>
+                <tbody>${rows}</tbody>
+            </table>
+        `;
+    }
+
+    const COOKIE_HEALTH_STYLES = new Map([
+        ['ok', { label: '正常', bg: 'rgba(74,222,128,0.15)', color: 'var(--success)' }],
+        ['suspect', { label: '疑似失效', bg: 'rgba(251,191,36,0.18)', color: '#fbbf24' }],
+        ['invalid', { label: '已失效', bg: 'rgba(248,113,113,0.2)', color: 'var(--danger)' }],
+        ['unknown', { label: '待检测', bg: 'rgba(148,163,184,0.16)', color: 'var(--muted)' }]
+    ]);
+
+    function renderCookieHealth(cookiesMap) {
+        const entries = Object.values(cookiesMap || {});
+        if (!entries.length) {
+            cookieHealthSection.hidden = true;
+            return;
+        }
+        cookieHealthSection.hidden = false;
+        const rows = entries.map(item => {
+            const style = COOKIE_HEALTH_STYLES.get(item.state) || COOKIE_HEALTH_STYLES.get('unknown');
+            return `
+            <tr>
+                <td>${escapeHTML(item.platform)}</td>
+                <td><span class="pill" style="background:${style.bg};color:${style.color};">${style.label}</span></td>
+                <td>${escapeHTML(item.reason || '—')}</td>
+                <td class="muted">${escapeHTML(item.checked_at || '—')}</td>
+            </tr>
+        `;
+        }).join('');
+        cookieHealthContainer.innerHTML = `
+            <table>
+                <thead>
+                    <tr>
+                        <th>平台</th>
+                        <th>状态</th>
+                        <th>说明</th>
+                        <th>最近检测</th>
                     </tr>
                 </thead>
                 <tbody>${rows}</tbody>
@@ -955,16 +1088,25 @@
     }
 
     async function refreshAll() {
+        if (authRequired) return;
         try {
-            const [status, live, rooms, config] = await Promise.all([
+            const [status, live, rooms, config, cookiesHealth] = await Promise.all([
                 fetchJSON('/api/status'),
                 fetchJSON('/api/live'),
                 fetchJSON('/api/rooms'),
-                fetchJSON('/api/config')
+                fetchJSON('/api/config'),
+                fetchJSON('/api/cookies/health')
             ]);
-            statusLabel.textContent = `监控中 ${status.monitoring} 个直播 | 更新时间 ${new Date(status.timestamp).toLocaleTimeString()}`;
+            const diskText = typeof status.disk_free_gb === 'number' && status.disk_free_gb >= 0
+                ? ` | 剩余空间 ${status.disk_free_gb} GB`
+                : '';
+            const cookieWarn = status.cookie_alerts > 0 ? ` | Cookie 告警 ${status.cookie_alerts}` : '';
+            statusLabel.textContent = `监控中 ${status.monitoring} 个直播${diskText}${cookieWarn} | 更新时间 ${new Date(status.timestamp).toLocaleTimeString()}`;
+            diskWarningBadge.style.display = status.disk_paused ? 'inline-flex' : 'none';
+            logoutButton.style.display = status.auth_enabled ? 'inline-block' : 'none';
             renderLive(live.live || []);
             renderRooms(rooms.rooms || []);
+            renderCookieHealth(cookiesHealth.cookies || {});
             renderConfig(config.config || {});
             nasEnabled = Boolean(status.nas_enabled);
             nasSettingsSection.hidden = !status.nas_settings_available;
@@ -975,7 +1117,9 @@
             if (currentTab === 'recordings') loadRecordings();
         } catch (error) {
             console.error(error);
-            statusLabel.textContent = '加载失败，请检查服务是否运行';
+            if (!authRequired) {
+                statusLabel.textContent = '加载失败，请检查服务是否运行';
+            }
         }
     }
 
@@ -1218,13 +1362,74 @@
         });
     });
 
+    loginForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const username = document.getElementById('login-username').value.trim();
+        const password = document.getElementById('login-password').value;
+        const submitBtn = loginForm.querySelector('button[type="submit"]');
+        submitBtn.disabled = true;
+        try {
+            const data = await fetchJSON('/api/auth/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ username, password })
+            });
+            setAuthToken(data.token || '');
+            authRequired = false;
+            loginModal.classList.remove('show');
+            document.getElementById('login-password').value = '';
+            await refreshAll();
+        } catch (error) {
+            setAlert(error.message || '登录失败', 'error', loginAlert);
+        } finally {
+            submitBtn.disabled = false;
+        }
+    });
+
+    logoutButton.addEventListener('click', async () => {
+        try {
+            await fetchJSON('/api/auth/logout', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: '{}'
+            });
+        } catch {
+            // 忽略网络错误，始终清理本地令牌。
+        }
+        setAuthToken('');
+        videoPlayer.pause();
+        videoPlayer.src = '';
+        playerModal.classList.remove('show');
+        showLoginModal('已退出登录');
+    });
+
     document.getElementById('refresh-button').addEventListener('click', refreshAll);
     document.getElementById('toggle-select-btn').addEventListener('click', toggleBatchMode);
     document.getElementById('select-all-btn').addEventListener('click', selectAll);
     document.getElementById('batch-delete-btn').addEventListener('click', batchDelete);
 
-    refreshAll();
+    async function bootstrapDashboard() {
+        try {
+            const authStatus = await fetchJSON('/api/auth/status');
+            if (authStatus.enabled) {
+                logoutButton.style.display = 'inline-block';
+                if (authStatus.username) {
+                    document.getElementById('login-username').value = authStatus.username;
+                }
+                if (!authStatus.authenticated) {
+                    showLoginModal();
+                    return;
+                }
+            }
+        } catch {
+            // 回落至直接刷新
+        }
+        await refreshAll();
+    }
+
+    bootstrapDashboard();
     setInterval(() => {
+        if (authRequired) return;
         if (currentTab === 'monitor') {
             refreshAll();
         } else if (nasEnabled) {
