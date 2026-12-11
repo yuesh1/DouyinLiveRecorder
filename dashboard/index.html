@@ -299,6 +299,38 @@
         .btn-play:hover {
             opacity: 0.8;
         }
+        .btn-download {
+            background: #0284c7;
+            color: white;
+            padding: 4px 12px;
+            border-radius: 6px;
+            font-size: 0.85rem;
+            width: auto;
+            text-decoration: none;
+            display: inline-flex;
+            align-items: center;
+            font-weight: 600;
+        }
+        .btn-download:hover {
+            opacity: 0.85;
+        }
+        .ext-badge {
+            display: inline-block;
+            padding: 1px 6px;
+            border-radius: 4px;
+            font-size: 0.72rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            background: rgba(56, 189, 248, 0.15);
+            color: var(--accent);
+            margin-right: 6px;
+        }
+        .player-status {
+            margin: 8px 0 0;
+            font-size: 0.85rem;
+            color: var(--muted);
+            min-height: 1.2em;
+        }
         .file-size {
             color: var(--muted);
             font-size: 0.85rem;
@@ -489,9 +521,11 @@
 <div id="player-modal" class="modal">
     <div class="modal-content video-player-modal">
         <div class="modal-header" id="player-title">视频播放</div>
-        <video id="video-player" controls></video>
+        <video id="video-player" controls preload="metadata"></video>
+        <div id="player-status" class="player-status"></div>
         <div class="modal-footer">
-            <button type="button" id="close-player-btn" style="background:var(--muted);">关闭</button>
+            <a id="player-download-link" class="btn-download" href="#" download>⬇ 下载原文件</a>
+            <button type="button" id="close-player-btn" style="background:var(--muted);width:auto;padding:8px 16px;">关闭</button>
         </div>
     </div>
 </div>
@@ -507,6 +541,16 @@
     const editAlert = document.getElementById('edit-alert');
     const playerModal = document.getElementById('player-modal');
     const videoPlayer = document.getElementById('video-player');
+    const playerStatus = document.getElementById('player-status');
+    const playerDownloadLink = document.getElementById('player-download-link');
+    const REMUX_EXTENSIONS = new Set(['ts', 'flv', 'mkv']);
+
+    function encodeMediaPath(relPath) {
+        return String(relPath || '')
+            .split('/')
+            .map(segment => encodeURIComponent(segment))
+            .join('/');
+    }
     const wxSection = document.getElementById('wx-section');
     const wxForm = document.getElementById('wx-form');
     const wxRoomsContainer = document.getElementById('wx-rooms-container');
@@ -828,7 +872,7 @@
 
     function renderConfig(config) {
         const sections = Object.entries(config).map(([section, values]) => {
-            const secretPattern = /cookie|token|password|passwd|secret|key|密码|令牌|授权/i;
+            const secretPattern = /cookie|token|password|passwd|secret|key|sendkey|webhook|推送接口链接|密码|令牌|授权/i;
             const rows = Object.entries(values)
                 .filter(([key]) => !secretPattern.test(key))
                 .map(([key, value]) => `<div><strong>${escapeHTML(key)}</strong>: ${escapeHTML(value)}</div>`)
@@ -883,9 +927,13 @@
         }
 
         const rows = history.map(rec => {
-            const playButton = rec.playable
-                ? `<button class="btn-play" data-path="${escapeHTML(rec.path)}" data-filename="${escapeHTML(rec.filename)}">▶ 播放</button>`
+            const ext = (rec.extension || (rec.filename && rec.filename.includes('.') ? rec.filename.split('.').pop() : '') || '').toLowerCase();
+            const encodedPath = rec.playable ? encodeMediaPath(rec.path) : '';
+            const actionsHtml = rec.playable
+                ? `<button class="btn-play" data-path="${escapeHTML(rec.path)}" data-filename="${escapeHTML(rec.filename)}" data-ext="${escapeHTML(ext)}">▶ 播放</button>` +
+                  `<a class="btn-download" href="/api/video/${escapeHTML(encodedPath)}?download=1" download="${escapeHTML(rec.filename)}">⬇ 下载</a>`
                 : '—';
+            const extBadge = ext ? `<span class="ext-badge">${escapeHTML(ext)}</span>` : '';
             return `
             <tr>
                 <td>
@@ -893,12 +941,12 @@
                     <div class="muted">${escapeHTML(rec.platform)}</div>
                 </td>
                 <td>
-                    <div>${escapeHTML(rec.filename)}</div>
+                    <div>${extBadge}${escapeHTML(rec.filename)}</div>
                     ${rec.playable ? `<div class="file-size">${escapeHTML(rec.size_mb)} MB</div>` : ''}
                 </td>
                 <td>${rec.modified ? new Date(rec.modified.replace(' ', 'T')).toLocaleString('zh-CN') : '—'}</td>
                 ${nasEnabled ? `<td>${renderArchiveState(rec.archive)}</td>` : ''}
-                <td><div class="action-buttons">${playButton}</div></td>
+                <td><div class="action-buttons">${actionsHtml}</div></td>
             </tr>
         `;}).join('');
 
@@ -922,19 +970,48 @@
         });
     }
 
+    function closeVideoPlayer() {
+        videoPlayer.pause();
+        videoPlayer.removeAttribute('src');
+        videoPlayer.load();
+        playerStatus.textContent = '';
+        playerModal.classList.remove('show');
+    }
+
     function handlePlay(event) {
         const btn = event.currentTarget;
         const path = btn.dataset.path;
         const filename = btn.dataset.filename;
+        const ext = (btn.dataset.ext || '').toLowerCase();
+        const encodedPath = encodeMediaPath(path);
+        const useRemux = REMUX_EXTENSIONS.has(ext);
+        const playUrl = useRemux ? `/api/video/stream/${encodedPath}` : `/api/video/${encodedPath}`;
+        const downloadUrl = `/api/video/${encodedPath}?download=1`;
 
         document.getElementById('player-title').textContent = filename;
-        videoPlayer.src = `/api/video/${encodeURIComponent(path)}`;
+        playerDownloadLink.href = downloadUrl;
+        playerDownloadLink.setAttribute('download', filename);
+        playerStatus.textContent = useRemux
+            ? `正在通过无损转封装流加载 ${ext.toUpperCase()} 视频...`
+            : '正在加载视频...';
+
+        videoPlayer.src = playUrl;
         playerModal.classList.add('show');
         videoPlayer.play().catch(err => {
+            if (err && err.name === 'AbortError') return;
             console.error('播放失败:', err);
-            alert('视频播放失败，请检查文件格式或网络连接');
+            playerStatus.textContent = '播放失败，可尝试点击下方「下载原文件」使用本地播放器观看。';
         });
     }
+
+    videoPlayer.addEventListener('playing', () => {
+        playerStatus.textContent = '';
+    });
+
+    videoPlayer.addEventListener('error', () => {
+        if (!playerModal.classList.contains('show')) return;
+        playerStatus.textContent = '视频加载失败，请检查文件完整性或点击「下载原文件」观看。';
+    });
 
     function switchTab(tabName) {
         currentTab = tabName;
@@ -1341,17 +1418,11 @@
         }
     });
 
-    document.getElementById('close-player-btn').addEventListener('click', () => {
-        videoPlayer.pause();
-        videoPlayer.src = '';
-        playerModal.classList.remove('show');
-    });
+    document.getElementById('close-player-btn').addEventListener('click', closeVideoPlayer);
 
     playerModal.addEventListener('click', (e) => {
         if (e.target === playerModal) {
-            videoPlayer.pause();
-            videoPlayer.src = '';
-            playerModal.classList.remove('show');
+            closeVideoPlayer();
         }
     });
 
@@ -1397,9 +1468,7 @@
             // 忽略网络错误，始终清理本地令牌。
         }
         setAuthToken('');
-        videoPlayer.pause();
-        videoPlayer.src = '';
-        playerModal.classList.remove('show');
+        closeVideoPlayer();
         showLoginModal('已退出登录');
     });
 

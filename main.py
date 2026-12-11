@@ -35,6 +35,7 @@ from src import spider, stream
 from src.cookie_health import CookieHealthMonitor
 from src.dashboard import DashboardServer, DashboardState
 from src.dashboard_auth import DashboardAuth
+from src.lifecycle import RoomLifecycleController, atomic_write_lines, normalize_url
 from src.nas_recording import finalize_native_recording
 from src.proxy import ProxyDetector
 from src.shutdown import ShutdownCoordinator, stop_process_gracefully
@@ -73,6 +74,9 @@ wx_recorder = None
 nas_settings = None
 nas_restart_at: float | None = None
 shutdown_coordinator = ShutdownCoordinator()
+lifecycle = RoomLifecycleController()
+running_list_lock = threading.Lock()
+empty_url_prompt_logged = False
 disk_guard = DiskGuard(logger=logger)
 cookie_monitor = CookieHealthMonitor(logger=logger)
 cookie_monitor_started = False
@@ -209,10 +213,25 @@ def perform_graceful_shutdown() -> None:
     )
 
 
+def on_dashboard_urls_stopped(urls: list[str]) -> None:
+    lifecycle.mark_stopped(urls)
+    for url in urls:
+        norm = normalize_url(url)
+        if norm and norm not in url_comments:
+            url_comments.append(norm)
+
+
+def on_dashboard_urls_resumed(urls: list[str]) -> None:
+    lifecycle.mark_resumed(urls)
+    normalized = {normalize_url(u) for u in urls if normalize_url(u)}
+    url_comments[:] = [u for u in url_comments if normalize_url(u) not in normalized]
+
+
 def signal_handler(sig_num, _frame):
     global exit_recording
     sig_name = signal.Signals(sig_num).name if sig_num in signal.Signals._value2member_map_ else str(sig_num)
     exit_recording = True
+    lifecycle.request_shutdown()
     shutdown_coordinator.request_shutdown(f"signal:{sig_name}")
 
 
@@ -430,26 +449,25 @@ def update_file(file_path: str, old_str: str, new_str: str, start_str: str = Non
                         f2.write(ini_URL_content)
                     return old_str
         if file_data:
-            with open(file_path, "w", encoding=text_encoding) as f:
-                f.write(''.join(file_data))
+            atomic_write_lines(file_path, file_data, text_encoding)
         return new_str
 
 
 def delete_line(file_path: str, del_line: str, delete_all: bool = False) -> None:
     with file_update_lock:
-        with open(file_path, 'r+', encoding=text_encoding) as f:
+        with open(file_path, 'r', encoding=text_encoding, errors='ignore') as f:
             lines = f.readlines()
-            f.seek(0)
-            f.truncate()
-            skip_line = False
-            for txt_line in lines:
-                if del_line in txt_line:
-                    if delete_all or not skip_line:
-                        skip_line = True
-                        continue
-                else:
-                    skip_line = False
-                f.write(txt_line)
+        new_lines = []
+        skip_line = False
+        for txt_line in lines:
+            if del_line in txt_line:
+                if delete_all or not skip_line:
+                    skip_line = True
+                    continue
+            else:
+                skip_line = False
+            new_lines.append(txt_line)
+        atomic_write_lines(file_path, new_lines, text_encoding)
 
 
 def get_startup_info(system_type: str):
@@ -674,10 +692,20 @@ def run_script(command: str) -> None:
 def clear_record_info(record_name: str, record_url: str) -> None:
     global monitoring
     mark_recording_stop(record_name)
-    if record_url in url_comments and record_url in running_list:
-        running_list.remove(record_url)
-        monitoring -= 1
-        color_obj.print_colored(f"[{record_name}]已经从录制列表中移除\n", color_obj.YELLOW)
+    should_remove = (
+        lifecycle.should_stop_url(record_url)
+        or record_url in url_comments
+        or shutdown_coordinator.is_shutting_down
+    )
+    if should_remove:
+        removed = False
+        with running_list_lock:
+            if record_url in running_list:
+                running_list.remove(record_url)
+                removed = True
+            monitoring = len(running_list)
+        if removed:
+            color_obj.print_colored(f"[{record_name}]已经从录制列表中移除\n", color_obj.YELLOW)
 
 
 def direct_download_stream(source_url: str, save_path: str, record_name: str, live_url: str, platform: str) -> bool:
@@ -703,8 +731,13 @@ def direct_download_stream(source_url: str, save_path: str, record_name: str, li
                     chunk_size = 1024 * 16
 
                     for chunk in response.iter_bytes(chunk_size):
-                        if live_url in url_comments or exit_recording or shutdown_coordinator.is_shutting_down:
-                            color_obj.print_colored(f"[{record_name}]录制时已被注释或请求停止,下载中断", color_obj.YELLOW)
+                        if (
+                            lifecycle.should_stop_url(live_url)
+                            or live_url in url_comments
+                            or exit_recording
+                            or shutdown_coordinator.is_shutting_down
+                        ):
+                            color_obj.print_colored(f"[{record_name}]录制时已被暂停/删除或请求停止,下载中断", color_obj.YELLOW)
                             interrupted = True
                             break
 
@@ -772,8 +805,13 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
             clean_exit_codes = (0, 255, -signal.SIGINT, -signal.SIGTERM) if os.name != 'nt' else (0, 255)
 
             while process.poll() is None:
-                if record_url in url_comments or exit_recording or shutdown_coordinator.is_shutting_down:
-                    reason_text = "收到停机信号" if shutdown_coordinator.is_shutting_down else "录制时已被注释或请求停止"
+                if (
+                    lifecycle.should_stop_url(record_url)
+                    or record_url in url_comments
+                    or exit_recording
+                    or shutdown_coordinator.is_shutting_down
+                ):
+                    reason_text = "收到停机信号" if shutdown_coordinator.is_shutting_down else "录制时已被暂停/删除或请求停止"
                     color_obj.print_colored(f"[{record_name}]{reason_text},正在优雅收尾 FFmpeg", color_obj.YELLOW)
                     if not nas_recording:
                         clear_record_info(record_name, record_url)
@@ -932,6 +970,15 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
     global error_count
 
     while True:
+        record_quality_zh, record_url, anchor_name = url_data
+        if (
+            lifecycle.should_stop_url(record_url)
+            or record_url in url_comments
+            or exit_recording
+            or shutdown_coordinator.is_shutting_down
+        ):
+            clear_record_info(f'序号{count_variable} {anchor_name or record_url}', record_url)
+            return
         try:
             record_finished = False
             run_once = False
@@ -939,7 +986,6 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
             new_record_url = ''
             count_time = time.time()
             retry = 0
-            record_quality_zh, record_url, anchor_name = url_data
             record_quality = get_quality_code(record_quality_zh)
             proxy_address = proxy_addr
             platform = '未知平台'
@@ -1423,6 +1469,9 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     else:
                         logger.error(f'{record_url} {platform}直播地址')
+                        with running_list_lock:
+                            if record_url in running_list:
+                                running_list.remove(record_url)
                         return
 
                     if anchor_name:
@@ -1446,8 +1495,13 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                         anchor_name = clean_name(anchor_name)
                         record_name = f'序号{count_variable} {anchor_name}'
 
-                        if record_url in url_comments or shutdown_coordinator.is_shutting_down:
-                            print(f"[{anchor_name}]已被注释或收到停机信号,本条线程将会退出")
+                        if (
+                            lifecycle.should_stop_url(record_url)
+                            or record_url in url_comments
+                            or exit_recording
+                            or shutdown_coordinator.is_shutting_down
+                        ):
+                            print(f"[{anchor_name}]已被暂停/删除或收到停机信号,本条线程将会退出")
                             clear_record_info(record_name, record_url)
                             return
 
@@ -2019,7 +2073,13 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                         error_count += 1
                         error_window.append(1)
 
-                if shutdown_coordinator.is_shutting_down:
+                if (
+                    lifecycle.should_stop_url(record_url)
+                    or record_url in url_comments
+                    or exit_recording
+                    or shutdown_coordinator.is_shutting_down
+                ):
+                    clear_record_info(f'序号{count_variable} {anchor_name or record_url}', record_url)
                     return
 
                 with stall_restarts_lock:
@@ -2048,12 +2108,21 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                 else:
                     x = num
 
-                # 这里是正常循环
+                # 这里是正常循环（每秒检查暂停/删除/停机状态，避免长时间僵死等待）
                 while x > 0:
+                    if (
+                        lifecycle.should_stop_url(record_url)
+                        or record_url in url_comments
+                        or exit_recording
+                    ):
+                        print(f"\n[{anchor_name or record_url}]已被暂停/删除或请求停止,监控线程退出")
+                        clear_record_info(f'序号{count_variable} {anchor_name or record_url}', record_url)
+                        return
                     x = x - 1
                     if loop_time:
                         print(f'\r{anchor_name}循环等待{x}秒 ', end="")
                     if shutdown_coordinator.wait_stop(1):
+                        clear_record_info(f'序号{count_variable} {anchor_name or record_url}', record_url)
                         return
                 if loop_time:
                     print('\r检测直播间中...', end="")
@@ -2062,7 +2131,11 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
             with max_request_lock:
                 error_count += 1
                 error_window.append(1)
+            if lifecycle.should_stop_url(record_url) or exit_recording or shutdown_coordinator.is_shutting_down:
+                clear_record_info(f'序号{count_variable} {anchor_name or record_url}', record_url)
+                return
             if shutdown_coordinator.wait_stop(2):
+                clear_record_info(f'序号{count_variable} {anchor_name or record_url}', record_url)
                 return
 
 
@@ -2258,15 +2331,29 @@ while True:
             with open(config_file, 'w', encoding=text_encoding) as file:
                 pass
 
+        if not os.path.isfile(url_config_file):
+            with file_update_lock:
+                with open(url_config_file, 'w', encoding=text_encoding) as file:
+                    pass
+
         ini_URL_content = ''
-        if os.path.isfile(url_config_file):
-            with open(url_config_file, 'r', encoding=text_encoding) as file:
+        with file_update_lock:
+            with open(url_config_file, 'r', encoding=text_encoding, errors='ignore') as file:
                 ini_URL_content = file.read().strip()
 
+        web_console_precheck = options.get(
+            read_config_value(config, 'Web控制台', '启用Web控制台(是/否)', "是"), True
+        )
         if not ini_URL_content and not nas_archive:
-            input_url = input('请输入要录制的主播直播间网址（尽量使用PC网页端的直播间地址）:\n')
-            with open(url_config_file, 'w', encoding=text_encoding) as file:
-                file.write(input_url)
+            if sys.stdin.isatty() and not web_console_precheck:
+                input_url = input('请输入要录制的主播直播间网址（尽量使用PC网页端的直播间地址）:\n')
+                with file_update_lock:
+                    atomic_write_lines(url_config_file, [input_url.strip() + '\n'], text_encoding)
+            elif not empty_url_prompt_logged:
+                logger.info("当前 URL_config.ini 为空，等待通过 Web 控制台或配置文件添加直播间地址...")
+                empty_url_prompt_logged = True
+        else:
+            empty_url_prompt_logged = False
     except OSError as err:
         logger.error(f"发生 I/O 错误: {err}")
 
@@ -2426,9 +2513,13 @@ while True:
                 disk_guard=disk_guard,
                 cookie_monitor=cookie_monitor,
                 auth=dashboard_auth,
+                on_urls_stopped=on_dashboard_urls_stopped,
+                on_urls_resumed=on_dashboard_urls_resumed,
             )
             dashboard_server = DashboardServer(dashboard_state, web_console_host, web_console_port, static_dir)
             dashboard_server.start()
+        elif not nas_archive:
+            dashboard_server.state.download_dir = record_root_dir
     elif dashboard_server:
         dashboard_server.stop()
         dashboard_server = None
@@ -2521,8 +2612,11 @@ while True:
 
     try:
         url_comments, line_list, url_line_list = [[] for _ in range(3)]
-        with (open(url_config_file, "r", encoding=text_encoding, errors='ignore') as file):
-            for origin_line in file:
+        with file_update_lock:
+            config_sync_revision = lifecycle.get_revision()
+            with open(url_config_file, "r", encoding=text_encoding, errors='ignore') as file:
+                raw_url_lines = file.readlines()
+        for origin_line in raw_url_lines:
                 if origin_line in line_list:
                     delete_line(url_config_file, origin_line)
                 line_list.append(origin_line)
@@ -2697,23 +2791,36 @@ while True:
                 update_file(url_config_file, old_str=replace_words[0], new_str=new_word, start_str=start_with)
 
         text_no_repeat_url = list(set(url_tuples_list))
+        lifecycle.sync_config_urls(
+            active_urls=[item[1] for item in text_no_repeat_url],
+            commented_urls=url_comments,
+            expected_revision=config_sync_revision,
+        )
 
         if len(text_no_repeat_url) > 0:
             for url_tuple in text_no_repeat_url:
-                monitoring = len(running_list)
+                with running_list_lock:
+                    monitoring = len(running_list)
+                    already_running = url_tuple[1] in running_list
 
                 if url_tuple[1] in not_record_list:
                     continue
 
-                if url_tuple[1] not in running_list:
+                if not already_running:
                     print(f"\r{'新增' if not first_start else '传入'}地址: {url_tuple[1]}")
-                    monitoring += 1
-                    args = [url_tuple, monitoring]
-                    create_var[f'thread_{monitoring}'] = threading.Thread(target=start_record, args=args)
-                    create_var[f'thread_{monitoring}'].daemon = True
-                    create_var[f'thread_{monitoring}'].start()
-                    running_list.append(url_tuple[1])
-                    time.sleep(local_delay_default)
+                    with running_list_lock:
+                        running_list.append(url_tuple[1])
+                        monitoring = len(running_list)
+                        thread_index = monitoring
+                    args = [url_tuple, thread_index]
+                    create_var[f'thread_{thread_index}'] = threading.Thread(target=start_record, args=args)
+                    create_var[f'thread_{thread_index}'].daemon = True
+                    create_var[f'thread_{thread_index}'].start()
+                    if shutdown_coordinator.wait_stop(local_delay_default):
+                        break
+        else:
+            with running_list_lock:
+                monitoring = len(running_list)
         url_tuples_list = []
         first_start = False
 

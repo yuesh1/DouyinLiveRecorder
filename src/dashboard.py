@@ -6,14 +6,18 @@ import datetime
 import json
 import os
 import re
+import shutil
+import subprocess
 import threading
 from dataclasses import dataclass
 from functools import partial
 from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
 from socketserver import ThreadingMixIn, TCPServer
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Tuple
-from urllib.parse import urlparse, unquote
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+from .lifecycle import atomic_write_lines, normalize_url
 
 if TYPE_CHECKING:
     from .cookie_health import CookieHealthMonitor
@@ -32,6 +36,7 @@ VIDEO_CONTENT_TYPES = {
     '.m4a': 'audio/mp4',
     '.mp3': 'audio/mpeg',
 }
+REMUX_MEDIA_EXTENSIONS = frozenset({'.ts', '.flv', '.mkv'})
 
 
 @dataclass
@@ -56,12 +61,17 @@ class DashboardState:
     disk_guard: DiskGuard | None = None
     cookie_monitor: CookieHealthMonitor | None = None
     auth: DashboardAuth | None = None
+    on_urls_stopped: Callable[[List[str]], None] | None = None
+    on_urls_resumed: Callable[[List[str]], None] | None = None
 
     def read_config(self) -> Dict[str, Dict[str, str]]:
         parser = configparser.RawConfigParser()
         parser.optionxform = str
         parser.read(self.config_path, encoding=self.encoding)
-        secret_pattern = re.compile(r'cookie|token|password|passwd|secret|key|密码|令牌|授权', re.I)
+        secret_pattern = re.compile(
+            r'cookie|token|password|passwd|secret|key|sendkey|webhook|推送接口链接|密码|令牌|授权',
+            re.I,
+        )
         return {
             section: {
                 key: value for key, value in parser.items(section)
@@ -70,57 +80,85 @@ class DashboardState:
             for section in parser.sections()
         }
 
-    def list_rooms(self) -> List[Dict[str, Any]]:
-        rooms: List[Dict[str, Any]] = []
+    def _read_lines_locked(self) -> List[str]:
         try:
-            with self.url_file_lock:
-                with open(self.url_config_path, 'r', encoding=self.encoding, errors='ignore') as file:
-                    for idx, raw_line in enumerate(file, start=1):
-                        stripped = raw_line.strip()
-                        if not stripped:
-                            continue
-                        commented = stripped.startswith('#')
-                        clean_line = stripped.lstrip('#').strip()
-                        if not clean_line:
-                            continue
-                        quality, url, anchor = self._parse_room_line(clean_line)
-                        rooms.append({
-                            "line": idx,
-                            "quality": quality,
-                            "url": url,
-                            "anchor": anchor,
-                            "commented": commented,
-                            "raw": raw_line.rstrip("\n"),
-                        })
+            with open(self.url_config_path, 'r', encoding=self.encoding, errors='ignore') as file:
+                return file.readlines()
         except FileNotFoundError:
-            pass
+            return []
+
+    def _parse_rooms_from_lines(self, lines: List[str]) -> List[Dict[str, Any]]:
+        rooms: List[Dict[str, Any]] = []
+        for idx, raw_line in enumerate(lines, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            commented = stripped.startswith('#')
+            clean_line = stripped.lstrip('#').strip()
+            if not clean_line:
+                continue
+            quality, url, anchor = self._parse_room_line(clean_line)
+            if not url:
+                continue
+            rooms.append({
+                "line": idx,
+                "quality": quality,
+                "url": url,
+                "anchor": anchor,
+                "commented": commented,
+                "raw": raw_line.rstrip("\r\n"),
+            })
         return rooms
 
+    def _notify_stopped(self, urls: List[str]) -> None:
+        if self.on_urls_stopped and urls:
+            try:
+                self.on_urls_stopped(urls)
+            except Exception as exc:
+                if self.logger:
+                    self.logger.warning(f"通知停止直播间失败: {exc}")
+
+    def _notify_resumed(self, urls: List[str]) -> None:
+        if self.on_urls_resumed and urls:
+            try:
+                self.on_urls_resumed(urls)
+            except Exception as exc:
+                if self.logger:
+                    self.logger.warning(f"通知恢复直播间失败: {exc}")
+
+    def list_rooms(self) -> List[Dict[str, Any]]:
+        with self.url_file_lock:
+            lines = self._read_lines_locked()
+        return self._parse_rooms_from_lines(lines)
+
     def add_room(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        url = (payload.get("url") or "").strip()
-        anchor = (payload.get("anchor") or "").strip()
+        url = normalize_url(payload.get("url") or "")
+        anchor = (payload.get("anchor") or "").strip().replace("\r", "").replace("\n", "")
         quality = (payload.get("quality") or "").strip() or self.default_quality_getter() or "原画"
 
         if not url:
             raise ValueError("直播间地址不能为空")
 
-        if "://" not in url:
-            url = f"https://{url}"
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("直播间地址格式不正确，请使用 http:// 或 https:// 链接")
 
         quality = quality if quality in QUALITY_CHOICES else "原画"
         anchor = anchor or "未命名主播"
         line = f"{quality},{url},主播: {anchor}\n"
 
-        existing = {room["url"] for room in self.list_rooms()}
-        if url in existing:
-            raise ValueError("该直播间已在监控列表中")
-
         with self.url_file_lock:
-            with open(self.url_config_path, 'a', encoding=self.encoding) as file:
-                if not line.endswith('\n'):
-                    line += '\n'
-                file.write(line)
+            lines = self._read_lines_locked()
+            rooms = self._parse_rooms_from_lines(lines)
+            existing = {room["url"] for room in rooms}
+            if url in existing:
+                raise ValueError("该直播间已在监控列表中")
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] = lines[-1] + "\n"
+            lines.append(line)
+            atomic_write_lines(self.url_config_path, lines, self.encoding)
 
+        self._notify_resumed([url])
         return {
             "quality": quality,
             "url": url,
@@ -128,169 +166,148 @@ class DashboardState:
         }
 
     def delete_room(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """删除指定的直播间"""
-        url = (payload.get("url") or "").strip()
-
+        """原子删除指定的直播间并立即通知停止监控/录制"""
+        url = normalize_url(payload.get("url") or "")
         if not url:
             raise ValueError("直播间地址不能为空")
 
-        rooms = self.list_rooms()
-        room_to_delete = None
-
-        for room in rooms:
-            if room["url"] == url:
-                room_to_delete = room
-                break
-
-        if not room_to_delete:
-            raise ValueError("未找到该直播间")
-
-        # 读取所有行，过滤掉要删除的行
         with self.url_file_lock:
-            with open(self.url_config_path, 'r', encoding=self.encoding, errors='ignore') as file:
-                lines = file.readlines()
+            lines = self._read_lines_locked()
+            rooms = self._parse_rooms_from_lines(lines)
+            matches = [room for room in rooms if room["url"] == url]
+            if not matches:
+                raise ValueError("未找到该直播间")
 
-            # 删除指定行（行号从1开始，列表索引从0开始）
-            line_index = room_to_delete["line"] - 1
-            if 0 <= line_index < len(lines):
-                deleted_line = lines.pop(line_index)
+            indices_to_remove = {room["line"] - 1 for room in matches}
+            new_lines = [line for idx, line in enumerate(lines) if idx not in indices_to_remove]
+            atomic_write_lines(self.url_config_path, new_lines, self.encoding)
+            anchor = matches[0].get("anchor", "")
 
-            # 写回文件
-            with open(self.url_config_path, 'w', encoding=self.encoding) as file:
-                file.writelines(lines)
-
+        self._notify_stopped([url])
         return {
             "url": url,
-            "anchor": room_to_delete.get("anchor", ""),
-            "deleted": True
+            "anchor": anchor,
+            "deleted": True,
         }
 
     def batch_delete_rooms(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """批量删除直播间"""
+        """原子批量删除直播间并立即通知停止对应线程"""
         urls = payload.get("urls", [])
-
         if not urls or not isinstance(urls, list):
             raise ValueError("urls参数必须是非空数组")
 
-        rooms = self.list_rooms()
-        url_set = set(urls)
-        rooms_to_delete = [room for room in rooms if room["url"] in url_set]
-
-        if not rooms_to_delete:
-            raise ValueError("未找到任何匹配的直播间")
-
-        # 获取要删除的行号（降序排列，从后往前删除）
-        line_indices = sorted([room["line"] - 1 for room in rooms_to_delete], reverse=True)
+        normalized_urls = {normalize_url(u) for u in urls if isinstance(u, str) and u.strip()}
+        if not normalized_urls:
+            raise ValueError("urls参数必须包含有效的直播间地址")
 
         with self.url_file_lock:
-            with open(self.url_config_path, 'r', encoding=self.encoding, errors='ignore') as file:
-                lines = file.readlines()
+            lines = self._read_lines_locked()
+            rooms = self._parse_rooms_from_lines(lines)
+            rooms_to_delete = [room for room in rooms if room["url"] in normalized_urls]
+            if not rooms_to_delete:
+                raise ValueError("未找到任何匹配的直播间")
 
-            # 从后往前删除，避免索引错乱
-            for line_index in line_indices:
-                if 0 <= line_index < len(lines):
-                    lines.pop(line_index)
+            indices_to_remove = {room["line"] - 1 for room in rooms_to_delete}
+            new_lines = [line for idx, line in enumerate(lines) if idx not in indices_to_remove]
+            atomic_write_lines(self.url_config_path, new_lines, self.encoding)
 
-            # 写回文件
-            with open(self.url_config_path, 'w', encoding=self.encoding) as file:
-                file.writelines(lines)
-
+        deleted_urls = list({room["url"] for room in rooms_to_delete})
+        self._notify_stopped(deleted_urls)
         return {
             "deleted_count": len(rooms_to_delete),
-            "deleted_rooms": [{"url": r["url"], "anchor": r.get("anchor", "")} for r in rooms_to_delete]
+            "deleted_rooms": [{"url": r["url"], "anchor": r.get("anchor", "")} for r in rooms_to_delete],
         }
 
     def toggle_room_status(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """切换直播间监控状态（暂停/恢复）"""
-        url = (payload.get("url") or "").strip()
-
+        """原子切换直播间监控状态（暂停/恢复）并通知后台线程"""
+        url = normalize_url(payload.get("url") or "")
         if not url:
             raise ValueError("直播间地址不能为空")
 
-        rooms = self.list_rooms()
-        target_room = None
-
-        for room in rooms:
-            if room["url"] == url:
-                target_room = room
-                break
-
-        if not target_room:
-            raise ValueError("未找到该直播间")
-
         with self.url_file_lock:
-            with open(self.url_config_path, 'r', encoding=self.encoding, errors='ignore') as file:
-                lines = file.readlines()
+            lines = self._read_lines_locked()
+            rooms = self._parse_rooms_from_lines(lines)
+            target_room = next((room for room in rooms if room["url"] == url), None)
+            if not target_room:
+                raise ValueError("未找到该直播间")
 
             line_index = target_room["line"] - 1
-            if 0 <= line_index < len(lines):
-                line = lines[line_index]
-                # 切换注释状态
-                if target_room["commented"]:
-                    # 当前是暂停状态，恢复监控（移除#）
-                    lines[line_index] = line.lstrip('#')
-                    new_status = "active"
-                else:
-                    # 当前是监控状态，暂停监控（添加#）
-                    lines[line_index] = '#' + line
-                    new_status = "paused"
+            line = lines[line_index]
+            if target_room["commented"]:
+                lines[line_index] = line.lstrip('#')
+                new_status = "active"
+            else:
+                lines[line_index] = '#' + line
+                new_status = "paused"
+            atomic_write_lines(self.url_config_path, lines, self.encoding)
+            anchor = target_room.get("anchor", "")
 
-            # 写回文件
-            with open(self.url_config_path, 'w', encoding=self.encoding) as file:
-                file.writelines(lines)
+        if new_status == "paused":
+            self._notify_stopped([url])
+        else:
+            self._notify_resumed([url])
 
         return {
             "url": url,
-            "anchor": target_room.get("anchor", ""),
+            "anchor": anchor,
             "status": new_status,
-            "commented": (new_status == "paused")
+            "commented": new_status == "paused",
         }
 
     def update_room(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """更新直播间信息"""
-        url = (payload.get("url") or "").strip()
-        new_anchor = (payload.get("anchor") or "").strip()
+        """原子更新直播间信息"""
+        url = normalize_url(payload.get("url") or "")
+        new_anchor = (payload.get("anchor") or "").strip().replace("\r", "").replace("\n", "")
         new_quality = (payload.get("quality") or "").strip()
 
         if not url:
             raise ValueError("直播间地址不能为空")
 
-        rooms = self.list_rooms()
-        target_room = None
-
-        for room in rooms:
-            if room["url"] == url:
-                target_room = room
-                break
-
-        if not target_room:
-            raise ValueError("未找到该直播间")
-
-        # 使用原值或新值
-        final_anchor = new_anchor or target_room.get("anchor", "未命名主播")
-        final_quality = new_quality if new_quality in QUALITY_CHOICES else target_room.get("quality", "原画")
-
         with self.url_file_lock:
-            with open(self.url_config_path, 'r', encoding=self.encoding, errors='ignore') as file:
-                lines = file.readlines()
+            lines = self._read_lines_locked()
+            rooms = self._parse_rooms_from_lines(lines)
+            target_room = next((room for room in rooms if room["url"] == url), None)
+            if not target_room:
+                raise ValueError("未找到该直播间")
+
+            final_anchor = new_anchor or target_room.get("anchor", "未命名主播")
+            final_quality = new_quality if new_quality in QUALITY_CHOICES else target_room.get("quality", "原画")
 
             line_index = target_room["line"] - 1
-            if 0 <= line_index < len(lines):
-                # 重新构造该行
-                prefix = '#' if target_room["commented"] else ''
-                new_line = f"{prefix}{final_quality},{url},主播: {final_anchor}\n"
-                lines[line_index] = new_line
-
-            # 写回文件
-            with open(self.url_config_path, 'w', encoding=self.encoding) as file:
-                file.writelines(lines)
+            prefix = '#' if target_room["commented"] else ''
+            lines[line_index] = f"{prefix}{final_quality},{url},主播: {final_anchor}\n"
+            atomic_write_lines(self.url_config_path, lines, self.encoding)
 
         return {
             "url": url,
             "anchor": final_anchor,
             "quality": final_quality,
-            "updated": True
+            "updated": True,
         }
+
+    def resolve_video_path(self, video_path: str) -> Path:
+        """严格校验并解析录制文件路径，防御目录穿越、符号链接逃逸和非媒体文件访问。"""
+        if not self.download_dir:
+            raise FileNotFoundError("Download directory not configured")
+        if not video_path or "\x00" in video_path:
+            raise PermissionError("Invalid video path")
+
+        base_dir = Path(self.download_dir).resolve()
+        cleaned_rel = video_path.replace("\\", "/").lstrip("/")
+        if not cleaned_rel:
+            raise PermissionError("Invalid video path")
+
+        candidate = (base_dir / cleaned_rel).resolve()
+        if candidate == base_dir or not candidate.is_relative_to(base_dir):
+            raise PermissionError("Access denied")
+
+        if candidate.suffix.lower() not in VIDEO_CONTENT_TYPES:
+            raise PermissionError("Unsupported media file type")
+
+        if not candidate.is_file():
+            raise FileNotFoundError("File not found")
+
+        return candidate
 
     def list_live_rooms(self) -> List[Dict[str, Any]]:
         now = datetime.datetime.now()
@@ -507,15 +524,20 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
 
     def do_HEAD(self):
         parsed = urlparse(self.path)
+        query_params = parse_qs(parsed.query)
         if not self._require_auth("HEAD", parsed.path):
             return
+        if parsed.path.startswith("/api/video/stream/"):
+            video_path = unquote(parsed.path[18:])
+            return self._serve_remux_stream(video_path, head_only=True)
         if parsed.path.startswith("/api/video/"):
             video_path = unquote(parsed.path[11:])
-            return self._serve_video(video_path, head_only=True)
+            return self._serve_video(video_path, query_params=query_params, head_only=True)
         return super().do_HEAD()
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        query_params = parse_qs(parsed.query)
         if not self._require_auth("GET", parsed.path):
             return
 
@@ -576,10 +598,14 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/recordings":
             return self._json_response({"recordings": self.state.list_recordings()})
 
-        # 视频文件服务
+        # 视频文件服务（转封装流路由需优先于 /api/video/）
+        if parsed.path.startswith("/api/video/stream/"):
+            video_path = unquote(parsed.path[18:])
+            return self._serve_remux_stream(video_path, head_only=False)
+
         if parsed.path.startswith("/api/video/"):
             video_path = unquote(parsed.path[11:])  # 移除 /api/video/ 前缀
-            return self._serve_video(video_path)
+            return self._serve_video(video_path, query_params=query_params, head_only=False)
 
         return super().do_GET()
 
@@ -757,27 +783,145 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _serve_video(self, video_path: str, *, head_only: bool = False):
-        """提供视频文件流服务，支持范围请求"""
-        if not self.state.download_dir:
-            self.send_error(404, "Download directory not configured")
+    @staticmethod
+    def _build_content_disposition(filename: str) -> str:
+        ascii_fallback = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "recording"
+        utf8_encoded = quote(filename, safe="")
+        return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{utf8_encoded}'
+
+    @staticmethod
+    def _cleanup_subprocess(proc: Optional[subprocess.Popen]) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+        except OSError:
+            pass
+        for pipe in (proc.stdout, proc.stderr, proc.stdin):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    def _start_remux_process(self, resolved_path: Path, transcode_audio: bool = False) -> Tuple[subprocess.Popen, bytes]:
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-i", str(resolved_path),
+            "-map", "0:v?",
+            "-map", "0:a?",
+            "-c:v", "copy",
+            "-c:a", "aac" if transcode_audio else "copy",
+        ]
+        if transcode_audio:
+            cmd.extend(["-b:a", "128k"])
+        cmd.extend([
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "-f", "mp4",
+            "pipe:1",
+        ])
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        first_chunk = proc.stdout.read(65536) if proc.stdout else b""
+        return proc, first_chunk
+
+    def _serve_remux_stream(self, video_path: str, *, head_only: bool = False):
+        """将 TS/FLV/MKV 通过 FFmpeg 无损转封装为浏览器原生可播的 fragmented MP4 流。"""
+        try:
+            resolved_path = self.state.resolve_video_path(video_path)
+        except PermissionError:
+            self.send_error(403, "Access denied")
+            return
+        except FileNotFoundError:
+            self.send_error(404, "File not found")
             return
 
+        if resolved_path.suffix.lower() not in REMUX_MEDIA_EXTENSIONS:
+            return self._serve_video(video_path, query_params={}, head_only=head_only)
+
+        if head_only:
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+
+        if not shutil.which("ffmpeg"):
+            self._json_response({"error": "服务器未安装 FFmpeg，无法转封装播放该格式，请点击下载观看"}, status=503)
+            return
+
+        proc: Optional[subprocess.Popen] = None
         try:
-            download_dir = Path(self.state.download_dir).resolve()
-            full_path = (download_dir / video_path).resolve()
-            if not full_path.is_relative_to(download_dir):
-                self.send_error(403, "Access denied")
+            proc, first_chunk = self._start_remux_process(resolved_path, transcode_audio=False)
+            if not first_chunk:
+                self._cleanup_subprocess(proc)
+                proc, first_chunk = self._start_remux_process(resolved_path, transcode_audio=True)
+
+            if not first_chunk:
+                err_msg = ""
+                if proc.stderr:
+                    err_msg = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                if self.state.logger:
+                    self.state.logger.error(f"FFmpeg 转封装播放失败: {resolved_path}, {err_msg}")
+                self._json_response({"error": "视频转封装失败，请尝试下载原文件播放"}, status=500)
                 return
 
-            content_type = VIDEO_CONTENT_TYPES.get(full_path.suffix.lower())
-            if not content_type or not full_path.is_file():
-                self.send_error(404, "File not found")
-                return
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Connection", "close")
+            self.end_headers()
 
+            self.wfile.write(first_chunk)
+            assert proc.stdout is not None
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except (IOError, OSError) as e:
+            if self.state.logger:
+                self.state.logger.error(f"转封装流传输异常: {resolved_path}, 错误: {e}")
+        finally:
+            self._cleanup_subprocess(proc)
+
+    def _serve_video(
+        self,
+        video_path: str,
+        *,
+        query_params: Optional[Dict[str, List[str]]] = None,
+        head_only: bool = False,
+    ):
+        """提供视频文件流服务，支持严格路径校验、Range 拖动、HEAD 与原文件下载"""
+        try:
+            full_path = self.state.resolve_video_path(video_path)
+        except PermissionError:
+            self.send_error(403, "Access denied")
+            return
+        except FileNotFoundError:
+            self.send_error(404, "File not found")
+            return
+
+        is_download = bool(query_params and query_params.get("download", [""])[0] in ("1", "true", "yes"))
+        disposition = self._build_content_disposition(full_path.name) if is_download else None
+
+        try:
+            content_type = VIDEO_CONTENT_TYPES.get(full_path.suffix.lower(), "application/octet-stream")
             file_size = full_path.stat().st_size
             range_header = self.headers.get('Range')
-            if range_header:
+            if range_header and not is_download:
                 # 解析范围请求
                 range_match = re.match(r'bytes=(\d+)-(\d*)', range_header)
                 if range_match:
@@ -785,7 +929,9 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                     end = int(range_match.group(2)) if range_match.group(2) else file_size - 1
 
                     if start >= file_size:
-                        self.send_error(416, "Requested Range Not Satisfiable")
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{file_size}")
+                        self.end_headers()
                         return
 
                     end = min(end, file_size - 1)
@@ -799,12 +945,11 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                     self.end_headers()
 
                     if not head_only:
-                        # 发送部分文件内容
                         with open(full_path, 'rb') as f:
                             f.seek(start)
                             remaining = length
                             while remaining > 0:
-                                chunk_size = min(8192, remaining)
+                                chunk_size = min(65536, remaining)
                                 chunk = f.read(chunk_size)
                                 if not chunk:
                                     break
@@ -813,22 +958,24 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 else:
                     self.send_error(400, "Invalid Range header")
             else:
-                # 完整文件响应
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(file_size))
                 self.send_header("Accept-Ranges", "bytes")
+                if disposition:
+                    self.send_header("Content-Disposition", disposition)
                 self.end_headers()
 
                 if not head_only:
-                    # 发送完整文件
                     with open(full_path, 'rb') as f:
                         while True:
-                            chunk = f.read(8192)
+                            chunk = f.read(65536)
                             if not chunk:
                                 break
                             self.wfile.write(chunk)
 
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
         except (IOError, OSError) as e:
             if self.state.logger:
                 self.state.logger.error(f"提供视频文件时出错: {full_path}, 错误: {e}")
