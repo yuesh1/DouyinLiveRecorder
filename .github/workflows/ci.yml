@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install system dependencies (ffmpeg)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt ruff
+
+      - name: Strict Python syntax check (zero SyntaxWarning)
+        run: |
+          python -W error::SyntaxWarning -m py_compile \
+            main.py msg_push.py \
+            src/*.py src/http_clients/*.py \
+            tests/*.py
+
+      - name: Frontend JS syntax check
+        run: node --check dashboard/app.js
+
+      - name: Lint core modules and tests with ruff
+        run: |
+          ruff check --select E9,F63,F7,F82 \
+            src/config_store.py \
+            src/cookie_health.py \
+            src/dashboard.py \
+            src/dashboard_auth.py \
+            src/lifecycle.py \
+            src/media_probe.py \
+            src/media_stream.py \
+            src/shutdown.py \
+            src/watchdog.py \
+            src/webdav_client.py \
+            tests/
+
+      - name: Run unit & integration test suite
+        run: python -W error::SyntaxWarning -m unittest discover -s tests -v

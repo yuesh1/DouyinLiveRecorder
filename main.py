@@ -39,6 +39,7 @@ from src.lifecycle import RoomHealthTracker, RoomLifecycleController, atomic_wri
 from src.nas_recording import finalize_native_recording
 from src.proxy import ProxyDetector
 from src.shutdown import ShutdownCoordinator, stop_process_gracefully
+from src.webdav_client import WebDavUploader
 from src.utils import logger
 from src import utils
 from src.watchdog import (
@@ -119,19 +120,14 @@ clear_command = "cls" if os_type == 'nt' else "clear"
 color_obj = utils.Color()
 os.environ['PATH'] = ffmpeg_path + os.pathsep + current_env_path
 
-webdav_queue = queue.Queue()
-webdav_worker_started = False
-webdav_settings = {
-    "enabled": False,
-    "server": "",
-    "remote_dir": "",
-    "username": "",
-    "password": "",
-    "timeout": 60,
-    "keep_local": True,
-    "retry": 3,
-    "verify_ssl": True,
-}
+webdav_uploader = WebDavUploader(
+    base_dir_getter=lambda: record_root_dir or os.path.abspath(default_path),
+    logger=logger,
+)
+
+
+def schedule_webdav_upload(target_path: str) -> None:
+    webdav_uploader.schedule(target_path)
 
 
 def mark_recording_start(record_name: str, session_info: dict[str, Any] | None = None) -> bool:
@@ -239,146 +235,6 @@ def signal_handler(sig_num, _frame):
 
 signal.signal(signal.SIGTERM, signal_handler)
 signal.signal(signal.SIGINT, signal_handler)
-
-
-def start_webdav_worker() -> None:
-    global webdav_worker_started
-    if webdav_worker_started:
-        return
-    worker = threading.Thread(target=webdav_worker, name="webdav_uploader", daemon=True)
-    worker.start()
-    webdav_worker_started = True
-
-
-def webdav_worker() -> None:
-    while True:
-        file_path, relative_path = webdav_queue.get()
-        try:
-            upload_file_via_webdav(file_path, relative_path)
-        finally:
-            webdav_queue.task_done()
-
-
-def upload_file_via_webdav(file_path: str, relative_path: str) -> None:
-    settings = webdav_settings
-    if not settings.get("enabled"):
-        return
-
-    server = settings.get("server", "").strip()
-    if not server:
-        logger.warning("WebDAV服务器地址未配置, 已跳过上传")
-        return
-
-    if not os.path.isfile(file_path):
-        logger.warning(f"WebDAV: 待上传文件不存在，跳过 {file_path}")
-        return
-
-    remote_path = build_remote_path(relative_path) or os.path.basename(file_path)
-    retries = max(1, int(settings.get("retry", 3)))
-    timeout = max(10, int(settings.get("timeout", 60)))
-    keep_local = settings.get("keep_local", True)
-    verify_ssl = settings.get("verify_ssl", True)
-    username = settings.get("username")
-    password = settings.get("password", "")
-
-    for attempt in range(1, retries + 1):
-        session = requests.Session()
-        session.verify = verify_ssl
-        if username:
-            session.auth = (username, password)
-        try:
-            ensure_remote_directories(session, remote_path, timeout, server)
-            url = build_remote_url(remote_path, server)
-            with open(file_path, 'rb') as file_obj:
-                response = session.put(
-                    url,
-                    data=file_obj,
-                    headers={'Content-Type': 'application/octet-stream'},
-                    timeout=timeout
-                )
-            if response.status_code in (200, 201, 204):
-                logger.info(f"WebDAV上传成功 -> {remote_path}")
-                if not keep_local:
-                    try:
-                        os.remove(file_path)
-                        logger.debug(f"WebDAV: 已删除本地文件 {file_path}")
-                    except OSError as err:
-                        logger.error(f"WebDAV: 删除本地文件失败 {file_path}, 错误: {err}")
-                return
-            logger.error(f"WebDAV上传失败，状态码: {response.status_code}, 响应: {response.text}")
-        except Exception as exc:
-            logger.error(f"WebDAV上传异常(第{attempt}次): {exc}")
-        time.sleep(min(5, attempt * 2))
-    logger.error(f"WebDAV: 多次上传失败，已放弃 {file_path}")
-
-
-def build_remote_path(relative_path: str) -> str:
-    remote_dir = webdav_settings.get("remote_dir", "").replace('\\', '/').strip('/')
-    cleaned_relative = relative_path.strip('/').replace('\\', '/')
-    path_parts = [segment for segment in cleaned_relative.split('/') if segment and segment not in ('.', '..')]
-    if remote_dir:
-        path_parts.insert(0, remote_dir)
-    return '/'.join(path_parts)
-
-
-def build_remote_url(remote_path: str, server: str, is_dir: bool = False) -> str:
-    base = server.rstrip('/')
-    remote_path = remote_path.strip('/')
-    if remote_path:
-        encoded = '/'.join(quote(part, safe='') for part in remote_path.split('/'))
-        url = f"{base}/{encoded}"
-    else:
-        url = base
-    if is_dir and not url.endswith('/'):
-        url += '/'
-    return url
-
-
-def ensure_remote_directories(session: requests.Session, remote_path: str, timeout: int, server: str) -> None:
-    directories = remote_path.split('/')[:-1]
-    current = ""
-    for part in directories:
-        if not part:
-            continue
-        current = f"{current}/{part}" if current else part
-        url = build_remote_url(current, server, is_dir=True)
-        try:
-            response = session.request("MKCOL", url, timeout=timeout)
-            if response.status_code in (200, 201, 204, 405):
-                continue
-        except Exception as exc:
-            logger.debug(f"WebDAV MKCOL异常: {exc}")
-
-
-def expand_output_files(path: str) -> list[str]:
-    normalized = os.path.normpath(os.path.expanduser(path))
-    if '%' in normalized:
-        pattern = re.sub(r'%0?\d+d', '*', normalized)
-        return sorted(glob.glob(pattern))
-    return [normalized]
-
-
-def get_relative_record_path(file_path: str) -> str:
-    base_dir = record_root_dir or os.path.abspath(default_path)
-    try:
-        rel_path = os.path.relpath(file_path, base_dir)
-        if rel_path.startswith('..'):
-            raise ValueError
-    except ValueError:
-        rel_path = os.path.basename(file_path)
-    return rel_path.replace('\\', '/')
-
-
-def schedule_webdav_upload(target_path: str) -> None:
-    if not webdav_settings.get("enabled") or not target_path:
-        return
-    for file_path in expand_output_files(target_path):
-        if os.path.isfile(file_path):
-            relative_path = get_relative_record_path(file_path)
-            webdav_queue.put((file_path, relative_path))
-            logger.debug(f"WebDAV: 已加入上传队列 {file_path}")
-        else:
-            logger.debug(f"WebDAV: 未找到可上传文件 {file_path}")
 
 
 def display_info() -> None:
@@ -2265,18 +2121,16 @@ def check_ffmpeg_existence() -> bool:
         result = subprocess.run(['ffmpeg', '-version'], check=True, capture_output=True, text=True)
         if result.returncode == 0:
             lines = result.stdout.splitlines()
-            version_line = lines[0]
-            built_line = lines[1]
-            print(version_line)
-            print(built_line)
+            if len(lines) >= 2:
+                print(lines[0])
+                print(lines[1])
     except subprocess.CalledProcessError as e:
         logger.error(e)
     except FileNotFoundError:
         pass
-    finally:
-        if check_ffmpeg():
-            time.sleep(1)
-            return True
+    if check_ffmpeg():
+        time.sleep(1)
+        return True
     return False
 
 
@@ -2527,7 +2381,7 @@ while True:
     webdav_ignore_ssl = options.get(
         read_config_value(config, 'WebDAV', 'WebDAV忽略证书验证(是/否)', "否"), False
     )
-    webdav_settings.update({
+    webdav_uploader.update_settings({
         "enabled": webdav_enabled,
         "server": webdav_server,
         "remote_dir": webdav_remote_dir,
@@ -2538,8 +2392,6 @@ while True:
         "retry": max(1, webdav_retry),
         "verify_ssl": not webdav_ignore_ssl,
     })
-    if webdav_enabled and not webdav_worker_started:
-        start_webdav_worker()
     web_console_enabled = options.get(
         read_config_value(config, 'Web控制台', '启用Web控制台(是/否)', "是"), True
     )

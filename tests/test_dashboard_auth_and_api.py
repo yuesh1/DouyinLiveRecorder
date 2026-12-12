@@ -25,7 +25,10 @@ def _http_request(url: str, *, method: str = "GET", headers: dict | None = None,
         with urllib.request.urlopen(req, timeout=5) as resp:
             return resp.status, dict(resp.headers), resp.read()
     except urllib.error.HTTPError as err:
-        return err.code, dict(err.headers), err.read()
+        try:
+            return err.code, dict(err.headers), err.read()
+        finally:
+            err.close()
 
 
 class TestDashboardAuthUnit(unittest.TestCase):

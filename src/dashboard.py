@@ -1,13 +1,11 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-import configparser
 import datetime
 import json
 import os
 import re
 import shutil
-import subprocess
 import threading
 from dataclasses import dataclass, field
 from functools import partial
@@ -15,10 +13,30 @@ from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
 from socketserver import ThreadingMixIn, TCPServer
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
+from .config_store import (
+    COOKIE_PLATFORM_KEYS,
+    LOG_FILE_MAP,
+    QUALITY_CHOICES,
+    VIDEO_FORMAT_CHOICES,
+    list_cookie_platforms,
+    read_basic_settings,
+    read_sanitized_config,
+    read_tail_logs,
+    sanitize_log_line,
+    update_basic_settings,
+    update_platform_cookie,
+)
 from .lifecycle import RoomHealthTracker, atomic_write_lines, normalize_url
 from .media_probe import MediaProbeCache
+from .media_stream import (
+    REMUX_MEDIA_EXTENSIONS,
+    VIDEO_CONTENT_TYPES,
+    resolve_safe_media_path,
+    serve_remux_stream,
+    serve_video_file,
+)
 
 if TYPE_CHECKING:
     from .cookie_health import CookieHealthMonitor
@@ -27,49 +45,19 @@ if TYPE_CHECKING:
     from .watchdog import DiskGuard
     from .wechat_recorder import WechatRecorder
 
-
-QUALITY_CHOICES = ("原画", "蓝光", "超清", "高清", "标清", "流畅")
-VIDEO_FORMAT_CHOICES = ("ts", "mkv", "flv", "mp4", "mp3音频", "m4a音频")
-VIDEO_CONTENT_TYPES = {
-    '.ts': 'video/mp2t',
-    '.mp4': 'video/mp4',
-    '.flv': 'video/x-flv',
-    '.mkv': 'video/x-matroska',
-    '.m4a': 'audio/mp4',
-    '.mp3': 'audio/mpeg',
-}
-REMUX_MEDIA_EXTENSIONS = frozenset({'.ts', '.flv', '.mkv'})
-LOG_FILE_MAP = {
-    "streamget": "streamget.log",
-    "playurl": "PlayURL.log",
-}
-COOKIE_PLATFORM_KEYS = {
-    "抖音直播": "抖音cookie",
-    "快手直播": "快手cookie",
-    "TikTok直播": "tiktok_cookie",
-    "虎牙直播": "虎牙cookie",
-    "斗鱼直播": "斗鱼cookie",
-    "YY直播": "yy_cookie",
-    "B站直播": "B站cookie",
-    "小红书直播": "小红书cookie",
-    "SOOP": "sooplive_cookie",
-    "Twitch直播": "twitch_cookie",
-    "YouTube直播": "youtube_cookie",
-    "淘宝直播": "taobao_cookie",
-    "京东直播": "jd_cookie",
-}
-_LOG_SECRET_PATTERNS = (
-    (re.compile(r'(?i)(access_token|token|password|passwd|secret|sendkey|key)=([^&\s]+)'), r'\1=***'),
-    (re.compile(r'(?i)(cookie\s*[:=]\s*)([^\r\n]+)'), r'\1***'),
-    (re.compile(r'(https?://)([^/\s:@]+):([^/\s@]+)@'), r'\1\2:***@'),
-)
-
-
-def sanitize_log_line(line: str) -> str:
-    cleaned = line.rstrip("\r\n")
-    for pattern, repl in _LOG_SECRET_PATTERNS:
-        cleaned = pattern.sub(repl, cleaned)
-    return cleaned
+__all__ = [
+    "COOKIE_PLATFORM_KEYS",
+    "LOG_FILE_MAP",
+    "QUALITY_CHOICES",
+    "REMUX_MEDIA_EXTENSIONS",
+    "VIDEO_CONTENT_TYPES",
+    "VIDEO_FORMAT_CHOICES",
+    "DashboardRequestHandler",
+    "DashboardServer",
+    "DashboardState",
+    "ThreadedHTTPServer",
+    "sanitize_log_line",
+]
 
 
 @dataclass
@@ -104,20 +92,7 @@ class DashboardState:
     config_file_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def read_config(self) -> Dict[str, Dict[str, str]]:
-        parser = configparser.RawConfigParser()
-        parser.optionxform = str
-        parser.read(self.config_path, encoding=self.encoding)
-        secret_pattern = re.compile(
-            r'cookie|token|password|passwd|secret|key|sendkey|webhook|推送接口链接|密码|令牌|授权',
-            re.I,
-        )
-        return {
-            section: {
-                key: value for key, value in parser.items(section)
-                if not secret_pattern.search(key) and not re.search(r'https?://[^\s/]*@', value, re.I)
-            }
-            for section in parser.sections()
-        }
+        return read_sanitized_config(self.config_path, self.encoding, self.config_file_lock)
 
     def _read_lines_locked(self) -> List[str]:
         try:
@@ -534,241 +509,33 @@ class DashboardState:
         }
 
     def list_cookie_platforms(self) -> List[Dict[str, Any]]:
-        """返回支持网页热更新的平台列表及是否已配置（绝不返回明文 Cookie）。"""
-        parser = configparser.RawConfigParser()
-        parser.optionxform = str
-        with self.config_file_lock:
-            parser.read(self.config_path, encoding=self.encoding)
-        cookie_section: Dict[str, str] = {}
-        if parser.has_section("Cookie"):
-            cookie_section = {k.lower(): v for k, v in parser.items("Cookie")}
-        result: List[Dict[str, Any]] = []
-        for platform, option_name in COOKIE_PLATFORM_KEYS.items():
-            val = (cookie_section.get(option_name.lower()) or "").strip()
-            result.append({
-                "platform": platform,
-                "configured": bool(val),
-            })
-        return result
-
-    def _update_ini_options_locked(self, updates_by_section: Dict[str, Dict[str, str]]) -> None:
-        """在持 config_file_lock 下保注释原子更新 config.ini 指定段与键值。"""
-        try:
-            with open(self.config_path, "r", encoding=self.encoding, errors="ignore") as f:
-                lines = f.readlines()
-        except FileNotFoundError:
-            lines = []
-
-        for section_name, kv_map in updates_by_section.items():
-            remaining = {k.lower(): (k, v) for k, v in kv_map.items()}
-            in_section = False
-            section_found = False
-            section_end = len(lines)
-
-            for idx, raw_line in enumerate(lines):
-                stripped = raw_line.strip()
-                if stripped.startswith("[") and stripped.endswith("]"):
-                    if in_section:
-                        section_end = idx
-                        break
-                    if stripped[1:-1].strip() == section_name:
-                        in_section = True
-                        section_found = True
-                    continue
-                if in_section and not stripped.startswith(("#", ";")) and "=" in raw_line:
-                    key_part = raw_line.split("=", 1)[0].strip()
-                    key_lower = key_part.lower()
-                    if key_lower in remaining:
-                        _, new_val = remaining.pop(key_lower)
-                        lines[idx] = f"{key_part} = {new_val}\n" if new_val != "" else f"{key_part} =\n"
-
-            if remaining:
-                new_lines = [
-                    f"{orig_k} = {val}\n" if val != "" else f"{orig_k} =\n"
-                    for orig_k, val in remaining.values()
-                ]
-                if section_found:
-                    insert_at = section_end
-                    if insert_at > 0 and not lines[insert_at - 1].endswith("\n"):
-                        lines[insert_at - 1] += "\n"
-                    lines[insert_at:insert_at] = new_lines
-                else:
-                    if lines and not lines[-1].endswith("\n"):
-                        lines[-1] += "\n"
-                    if lines and lines[-1].strip():
-                        lines.append("\n")
-                    lines.append(f"[{section_name}]\n")
-                    lines.extend(new_lines)
-
-        atomic_write_lines(self.config_path, lines, self.encoding)
+        return list_cookie_platforms(self.config_path, self.encoding, self.config_file_lock)
 
     def read_basic_settings(self) -> Dict[str, Any]:
-        """读取可在网页直接编辑的常用非敏感录制与推送参数。"""
-        parser = configparser.RawConfigParser()
-        parser.optionxform = str
-        with self.config_file_lock:
-            parser.read(self.config_path, encoding=self.encoding)
-
-        def get_opt(section: str, key: str, default: str) -> str:
-            if not parser.has_section(section):
-                return default
-            key_lower = key.lower()
-            for opt_k, opt_v in parser.items(section):
-                if opt_k.lower() == key_lower:
-                    return (opt_v or "").strip()
-            return default
-
-        def as_int(raw: str, default: int) -> int:
-            try:
-                return int(str(raw).strip())
-            except ValueError:
-                return default
-
-        def as_float(raw: str, default: float) -> float:
-            try:
-                return float(str(raw).strip())
-            except ValueError:
-                return default
-
-        def as_bool(raw: str, default: bool) -> bool:
-            s = (raw or "").strip()
-            if s == "是":
-                return True
-            if s == "否":
-                return False
-            return default
-
-        quality = get_opt("录制设置", "原画|超清|高清|标清|流畅", "原画")
-        if quality not in QUALITY_CHOICES:
-            quality = "原画"
-        fmt = get_opt("录制设置", "视频保存格式ts|mkv|flv|mp4|mp3音频|m4a音频", "ts").lower()
-        if fmt not in VIDEO_FORMAT_CHOICES:
-            fmt = "ts"
-
-        return {
-            "delay_seconds": as_int(get_opt("录制设置", "循环时间(秒)", "600"), 600),
-            "default_quality": quality,
-            "video_format": fmt,
-            "split_enabled": as_bool(get_opt("录制设置", "分段录制是否开启", "是"), True),
-            "split_seconds": as_int(get_opt("录制设置", "视频分段时间(秒)", "1800"), 1800),
-            "convert_to_mp4": as_bool(get_opt("录制设置", "录制完成后自动转为mp4格式", "是"), True),
-            "disk_limit_gb": as_float(get_opt("录制设置", "录制空间剩余阈值(gb)", "1.0"), 1.0),
-            "max_threads": as_int(get_opt("录制设置", "同一时间访问网络的线程数", "3"), 3),
-            "push_channels": get_opt("推送配置", "直播状态推送渠道", ""),
-            "push_on_start": as_bool(get_opt("推送配置", "开播推送开启(是/否)", "是"), True),
-            "push_on_end": as_bool(get_opt("推送配置", "关播推送开启(是/否)", "否"), False),
-            "notify_only": as_bool(get_opt("推送配置", "只推送通知不录制(是/否)", "否"), False),
-            "test_push_available": self.test_push_fn is not None,
-        }
+        return read_basic_settings(
+            self.config_path,
+            self.encoding,
+            self.config_file_lock,
+            test_push_available=self.test_push_fn is not None,
+        )
 
     def update_basic_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """校验并热保存常用非敏感录制与推送参数到 config.ini（3 秒内自动生效）。"""
-        def parse_int_range(name: str, val: Any, low: int, high: int) -> int:
-            try:
-                num = int(val)
-            except (TypeError, ValueError):
-                raise ValueError(f"{name} 必须是整数") from None
-            if not low <= num <= high:
-                raise ValueError(f"{name} 必须在 {low} 到 {high} 之间")
-            return num
-
-        def parse_float_range(name: str, val: Any, low: float, high: float) -> float:
-            try:
-                num = float(val)
-            except (TypeError, ValueError):
-                raise ValueError(f"{name} 必须是数字") from None
-            if not low <= num <= high:
-                raise ValueError(f"{name} 必须在 {low} 到 {high} 之间")
-            return round(num, 2)
-
-        def parse_bool_zh(val: Any) -> str:
-            if isinstance(val, bool):
-                return "是" if val else "否"
-            if str(val).strip().lower() in ("true", "1", "是", "yes"):
-                return "是"
-            return "否"
-
-        rec_updates: Dict[str, str] = {}
-        push_updates: Dict[str, str] = {}
-
-        if "delay_seconds" in payload:
-            rec_updates["循环时间(秒)"] = str(parse_int_range("循环时间(秒)", payload["delay_seconds"], 10, 86400))
-        if "default_quality" in payload:
-            q = str(payload["default_quality"] or "").strip()
-            if q not in QUALITY_CHOICES:
-                raise ValueError(f"不支持的默认画质: {q}")
-            rec_updates["原画|超清|高清|标清|流畅"] = q
-        if "video_format" in payload:
-            fmt = str(payload["video_format"] or "").strip().lower()
-            if fmt not in VIDEO_FORMAT_CHOICES:
-                raise ValueError(f"不支持的视频保存格式: {fmt}")
-            rec_updates["视频保存格式ts|mkv|flv|mp4|mp3音频|m4a音频"] = fmt
-        if "split_enabled" in payload:
-            rec_updates["分段录制是否开启"] = parse_bool_zh(payload["split_enabled"])
-        if "split_seconds" in payload:
-            rec_updates["视频分段时间(秒)"] = str(parse_int_range("视频分段时间(秒)", payload["split_seconds"], 60, 43200))
-        if "convert_to_mp4" in payload:
-            rec_updates["录制完成后自动转为mp4格式"] = parse_bool_zh(payload["convert_to_mp4"])
-        if "disk_limit_gb" in payload:
-            rec_updates["录制空间剩余阈值(gb)"] = str(parse_float_range("磁盘剩余阈值(GB)", payload["disk_limit_gb"], 0.5, 1000.0))
-        if "max_threads" in payload:
-            rec_updates["同一时间访问网络的线程数"] = str(parse_int_range("并发网络线程数", payload["max_threads"], 1, 20))
-
-        if "push_channels" in payload:
-            channels = str(payload["push_channels"] or "").replace("\r", "").replace("\n", "").strip()
-            if len(channels) > 120:
-                raise ValueError("推送渠道字符串过长")
-            push_updates["直播状态推送渠道"] = channels
-        if "push_on_start" in payload:
-            push_updates["开播推送开启(是/否)"] = parse_bool_zh(payload["push_on_start"])
-        if "push_on_end" in payload:
-            push_updates["关播推送开启(是/否)"] = parse_bool_zh(payload["push_on_end"])
-        if "notify_only" in payload:
-            push_updates["只推送通知不录制(是/否)"] = parse_bool_zh(payload["notify_only"])
-
-        updates: Dict[str, Dict[str, str]] = {}
-        if rec_updates:
-            updates["录制设置"] = rec_updates
-        if push_updates:
-            updates["推送配置"] = push_updates
-        if not updates:
-            raise ValueError("未提供需要更新的设置项")
-
-        with self.config_file_lock:
-            self._update_ini_options_locked(updates)
-
-        return self.read_basic_settings()
+        return update_basic_settings(
+            self.config_path,
+            self.encoding,
+            self.config_file_lock,
+            payload,
+            test_push_available=self.test_push_fn is not None,
+        )
 
     def update_platform_cookie(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """热更新指定平台的 Cookie 至 config.ini（保留原注释与其他段，且不回显明文）。"""
-        platform = (payload.get("platform") or "").strip()
-        cookie_value = str(payload.get("cookie") or "").replace("\r", "").replace("\n", "").strip()
-
-        if platform not in COOKIE_PLATFORM_KEYS:
-            raise ValueError("不支持的平台名称")
-
-        option_name = COOKIE_PLATFORM_KEYS[platform]
-        with self.config_file_lock:
-            self._update_ini_options_locked({"Cookie": {option_name: cookie_value}})
-
-        # 立即同步到 CookieHealthMonitor 触发状态刷新/复检
-        if self.cookie_monitor is not None:
-            parser = configparser.RawConfigParser()
-            parser.optionxform = str
-            with self.config_file_lock:
-                parser.read(self.config_path, encoding=self.encoding)
-            cookie_section = {k.lower(): v for k, v in parser.items("Cookie")} if parser.has_section("Cookie") else {}
-            sync_payload = {
-                p: (cookie_section.get(opt.lower()) or "").strip()
-                for p, opt in COOKIE_PLATFORM_KEYS.items()
-            }
-            self.cookie_monitor.sync_cookies(sync_payload)
-
-        return {
-            "ok": True,
-            "platform": platform,
-            "configured": bool(cookie_value),
-        }
+        return update_platform_cookie(
+            self.config_path,
+            self.encoding,
+            self.config_file_lock,
+            payload,
+            cookie_monitor=self.cookie_monitor,
+        )
 
     def read_logs(
         self,
@@ -778,88 +545,17 @@ class DashboardState:
         keyword: str = "",
         limit: int = 200,
     ) -> Dict[str, Any]:
-        """读取并脱敏最近日志行，支持按文件、级别与关键词过滤。"""
-        selected_key = log_key if log_key in LOG_FILE_MAP else "streamget"
-        clamped_limit = max(20, min(1000, int(limit or 200)))
-        level_upper = (level or "ALL").strip().upper()
-        kw_lower = (keyword or "").strip().lower()
-
-        if not self.log_dir:
-            return {
-                "file": selected_key,
-                "available_files": list(LOG_FILE_MAP.keys()),
-                "total_matched": 0,
-                "lines": [],
-                "updated_at": datetime.datetime.now().isoformat(),
-            }
-
-        log_path = Path(self.log_dir) / LOG_FILE_MAP[selected_key]
-        if not log_path.is_file():
-            return {
-                "file": selected_key,
-                "available_files": list(LOG_FILE_MAP.keys()),
-                "total_matched": 0,
-                "lines": [],
-                "updated_at": datetime.datetime.now().isoformat(),
-            }
-
-        try:
-            # 最多读取尾部 512KB，避免大文件阻塞内存
-            file_size = log_path.stat().st_size
-            read_bytes = min(file_size, 512 * 1024)
-            with open(log_path, "rb") as f:
-                if file_size > read_bytes:
-                    f.seek(file_size - read_bytes)
-                    f.readline()  # 丢弃可能截断的首行
-                raw_text = f.read().decode("utf-8", errors="replace")
-        except OSError as exc:
-            if self.logger:
-                self.logger.warning(f"读取日志文件失败 {log_path}: {exc}")
-            raw_text = ""
-
-        matched: List[str] = []
-        for raw_line in raw_text.splitlines():
-            line = sanitize_log_line(raw_line)
-            if not line:
-                continue
-            if level_upper != "ALL":
-                if f"| {level_upper}" not in line.upper():
-                    continue
-            if kw_lower and kw_lower not in line.lower():
-                continue
-            matched.append(line)
-
-        return {
-            "file": selected_key,
-            "available_files": list(LOG_FILE_MAP.keys()),
-            "total_matched": len(matched),
-            "lines": matched[-clamped_limit:],
-            "updated_at": datetime.datetime.now().isoformat(),
-        }
+        return read_tail_logs(
+            self.log_dir,
+            log_key=log_key,
+            level=level,
+            keyword=keyword,
+            limit=limit,
+            logger=self.logger,
+        )
 
     def resolve_video_path(self, video_path: str) -> Path:
-        """严格校验并解析录制文件路径，防御目录穿越、符号链接逃逸和非媒体文件访问。"""
-        if not self.download_dir:
-            raise FileNotFoundError("Download directory not configured")
-        if not video_path or "\x00" in video_path:
-            raise PermissionError("Invalid video path")
-
-        base_dir = Path(self.download_dir).resolve()
-        cleaned_rel = video_path.replace("\\", "/").lstrip("/")
-        if not cleaned_rel:
-            raise PermissionError("Invalid video path")
-
-        candidate = (base_dir / cleaned_rel).resolve()
-        if candidate == base_dir or not candidate.is_relative_to(base_dir):
-            raise PermissionError("Access denied")
-
-        if candidate.suffix.lower() not in VIDEO_CONTENT_TYPES:
-            raise PermissionError("Unsupported media file type")
-
-        if not candidate.is_file():
-            raise FileNotFoundError("File not found")
-
-        return candidate
+        return resolve_safe_media_path(self.download_dir, video_path)
 
     def list_live_rooms(self) -> List[Dict[str, Any]]:
         now = datetime.datetime.now()
@@ -1420,119 +1116,14 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    @staticmethod
-    def _build_content_disposition(filename: str) -> str:
-        ascii_fallback = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "recording"
-        utf8_encoded = quote(filename, safe="")
-        return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{utf8_encoded}'
-
-    @staticmethod
-    def _cleanup_subprocess(proc: Optional[subprocess.Popen]) -> None:
-        if proc is None:
-            return
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2)
-        except OSError:
-            pass
-        for pipe in (proc.stdout, proc.stderr, proc.stdin):
-            if pipe is not None:
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
-
-    def _start_remux_process(self, resolved_path: Path, transcode_audio: bool = False) -> Tuple[subprocess.Popen, bytes]:
-        cmd = [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel", "error",
-            "-i", str(resolved_path),
-            "-map", "0:v?",
-            "-map", "0:a?",
-            "-c:v", "copy",
-            "-c:a", "aac" if transcode_audio else "copy",
-        ]
-        if transcode_audio:
-            cmd.extend(["-b:a", "128k"])
-        cmd.extend([
-            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-            "-f", "mp4",
-            "pipe:1",
-        ])
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        first_chunk = proc.stdout.read(65536) if proc.stdout else b""
-        return proc, first_chunk
-
     def _serve_remux_stream(self, video_path: str, *, head_only: bool = False):
-        """将 TS/FLV/MKV 通过 FFmpeg 无损转封装为浏览器原生可播的 fragmented MP4 流。"""
-        try:
-            resolved_path = self.state.resolve_video_path(video_path)
-        except PermissionError:
-            self.send_error(403, "Access denied")
-            return
-        except FileNotFoundError:
-            self.send_error(404, "File not found")
-            return
-
-        if resolved_path.suffix.lower() not in REMUX_MEDIA_EXTENSIONS:
-            return self._serve_video(video_path, query_params={}, head_only=head_only)
-
-        if head_only:
-            self.send_response(200)
-            self.send_header("Content-Type", "video/mp4")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            return
-
-        if not shutil.which("ffmpeg"):
-            self._json_response({"error": "服务器未安装 FFmpeg，无法转封装播放该格式，请点击下载观看"}, status=503)
-            return
-
-        proc: Optional[subprocess.Popen] = None
-        try:
-            proc, first_chunk = self._start_remux_process(resolved_path, transcode_audio=False)
-            if not first_chunk:
-                self._cleanup_subprocess(proc)
-                proc, first_chunk = self._start_remux_process(resolved_path, transcode_audio=True)
-
-            if not first_chunk:
-                err_msg = ""
-                if proc.stderr:
-                    err_msg = proc.stderr.read().decode("utf-8", errors="ignore").strip()
-                if self.state.logger:
-                    self.state.logger.error(f"FFmpeg 转封装播放失败: {resolved_path}, {err_msg}")
-                self._json_response({"error": "视频转封装失败，请尝试下载原文件播放"}, status=500)
-                return
-
-            self.send_response(200)
-            self.send_header("Content-Type", "video/mp4")
-            self.send_header("Connection", "close")
-            self.end_headers()
-
-            self.wfile.write(first_chunk)
-            assert proc.stdout is not None
-            while True:
-                chunk = proc.stdout.read(65536)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
-        except (IOError, OSError) as e:
-            if self.state.logger:
-                self.state.logger.error(f"转封装流传输异常: {resolved_path}, 错误: {e}")
-        finally:
-            self._cleanup_subprocess(proc)
+        serve_remux_stream(
+            self,
+            self.state.download_dir,
+            video_path,
+            head_only=head_only,
+            logger=self.state.logger,
+        )
 
     def _serve_video(
         self,
@@ -1541,82 +1132,14 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         query_params: Optional[Dict[str, List[str]]] = None,
         head_only: bool = False,
     ):
-        """提供视频文件流服务，支持严格路径校验、Range 拖动、HEAD 与原文件下载"""
-        try:
-            full_path = self.state.resolve_video_path(video_path)
-        except PermissionError:
-            self.send_error(403, "Access denied")
-            return
-        except FileNotFoundError:
-            self.send_error(404, "File not found")
-            return
-
-        is_download = bool(query_params and query_params.get("download", [""])[0] in ("1", "true", "yes"))
-        disposition = self._build_content_disposition(full_path.name) if is_download else None
-
-        try:
-            content_type = VIDEO_CONTENT_TYPES.get(full_path.suffix.lower(), "application/octet-stream")
-            file_size = full_path.stat().st_size
-            range_header = self.headers.get('Range')
-            if range_header and not is_download:
-                # 解析范围请求
-                range_match = re.match(r'bytes=(\d+)-(\d*)', range_header)
-                if range_match:
-                    start = int(range_match.group(1))
-                    end = int(range_match.group(2)) if range_match.group(2) else file_size - 1
-
-                    if start >= file_size:
-                        self.send_response(416)
-                        self.send_header("Content-Range", f"bytes */{file_size}")
-                        self.end_headers()
-                        return
-
-                    end = min(end, file_size - 1)
-                    length = end - start + 1
-
-                    self.send_response(206)  # Partial Content
-                    self.send_header("Content-Type", content_type)
-                    self.send_header("Content-Length", str(length))
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-                    self.send_header("Accept-Ranges", "bytes")
-                    self.end_headers()
-
-                    if not head_only:
-                        with open(full_path, 'rb') as f:
-                            f.seek(start)
-                            remaining = length
-                            while remaining > 0:
-                                chunk_size = min(65536, remaining)
-                                chunk = f.read(chunk_size)
-                                if not chunk:
-                                    break
-                                self.wfile.write(chunk)
-                                remaining -= len(chunk)
-                else:
-                    self.send_error(400, "Invalid Range header")
-            else:
-                self.send_response(200)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(file_size))
-                self.send_header("Accept-Ranges", "bytes")
-                if disposition:
-                    self.send_header("Content-Disposition", disposition)
-                self.end_headers()
-
-                if not head_only:
-                    with open(full_path, 'rb') as f:
-                        while True:
-                            chunk = f.read(65536)
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
-
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
-        except (IOError, OSError) as e:
-            if self.state.logger:
-                self.state.logger.error(f"提供视频文件时出错: {full_path}, 错误: {e}")
-            self.send_error(500, "Internal server error")
+        serve_video_file(
+            self,
+            self.state.download_dir,
+            video_path,
+            query_params=query_params,
+            head_only=head_only,
+            logger=self.state.logger,
+        )
 
 
 class DashboardServer:
