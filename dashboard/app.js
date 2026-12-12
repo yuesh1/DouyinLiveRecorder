@@ -150,8 +150,8 @@ nasApplyButton.addEventListener('click', async () => {
 const AUTH_TOKEN_KEY = 'dlr_auth_token';
 const diskWarningBadge = document.getElementById('disk-warning-badge');
 const logoutButton = document.getElementById('logout-button');
-const cookieHealthSection = document.getElementById('cookie-health-section');
-const cookieHealthContainer = document.getElementById('cookie-health-container');
+const cookieHealthSection = document.getElementById('cred-health-section');
+const cookieHealthContainer = document.getElementById('cred-health-container');
 const loginModal = document.getElementById('login-modal');
 const loginForm = document.getElementById('login-form');
 const loginAlert = document.getElementById('login-alert');
@@ -263,10 +263,10 @@ const diskBarFill = document.getElementById('disk-bar-fill');
 const diskMeterText = document.getElementById('disk-meter-text');
 const importModal = document.getElementById('import-modal');
 const importAlert = document.getElementById('import-alert');
-const cookieModal = document.getElementById('cookie-modal');
-const cookieModalAlert = document.getElementById('cookie-modal-alert');
-const cookieSectionAlert = document.getElementById('cookie-section-alert');
-const cookiePlatformSelect = document.getElementById('cookie-platform');
+const cookieModal = document.getElementById('cred-modal');
+const cookieModalAlert = document.getElementById('cred-modal-alert');
+const cookieSectionAlert = document.getElementById('cred-section-alert');
+const cookiePlatformSelect = document.getElementById('cred-platform');
 const recordingsAlert = document.getElementById('recordings-alert');
 const recordingsPagination = document.getElementById('recordings-pagination');
 const logsOutput = document.getElementById('logs-output');
@@ -351,7 +351,7 @@ function openCookieModal(defaultPlatform = '') {
     if (defaultPlatform) {
         cookiePlatformSelect.value = defaultPlatform;
     }
-    document.getElementById('cookie-value').value = '';
+    document.getElementById('cred-value').value = '';
     cookieModalAlert.innerHTML = '';
     cookieModal.classList.add('show');
 }
@@ -361,7 +361,7 @@ let cachedQrPlatforms = [
     { platform: '快手直播', mode: 'http', label: '快手 App 扫码', available: true },
     { platform: 'B站直播', mode: 'http', label: '哔哩哔哩 App 扫码', available: true },
 ];
-const qrCookieModal = document.getElementById('qr-cookie-modal');
+const qrCookieModal = document.getElementById('qr-cred-modal');
 const qrModalAlert = document.getElementById('qr-modal-alert');
 const qrPlatformSelect = document.getElementById('qr-platform-select');
 const qrLoginImg = document.getElementById('qr-login-img');
@@ -520,6 +520,23 @@ async function closeQrCookieModal() {
     await cancelActiveQrSession();
 }
 
+async function clearPlatformCookie(platform) {
+    if (!platform) return;
+    if (!confirm(`确定要清除「${platform}」已保存的 Cookie 吗？`)) return;
+    try {
+        await fetchJSON('/api/cookies/update', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ platform, cookie: '' })
+        });
+        cookieModal.classList.remove('show');
+        setAlert(`已清除「${platform}」Cookie ✅`, 'success', cookieSectionAlert);
+        await refreshAll();
+    } catch (error) {
+        setAlert(`清除失败: ${error.message}`, 'error', cookieSectionAlert);
+    }
+}
+
 function renderCookieHealth(cookiesMap, platformsList, qrPlatformsList) {
     if (Array.isArray(platformsList)) {
         cachedCookiePlatforms = platformsList;
@@ -537,15 +554,21 @@ function renderCookieHealth(cookiesMap, platformsList, qrPlatformsList) {
     const rows = entries.map(item => {
         const style = COOKIE_HEALTH_STYLES.get(item.state) || COOKIE_HEALTH_STYLES.get('unknown');
         const qrBtn = qrSupportedSet.has(item.platform)
-            ? `<button type="button" class="btn-check btn-cookie-qr" data-platform="${escapeHTML(item.platform)}">扫码获取</button>`
+            ? `<button type="button" class="btn-check btn-cred-qr" data-platform="${escapeHTML(item.platform)}">扫码获取</button>`
             : '';
         return `
         <tr>
-            <td>${escapeHTML(item.platform)}</td>
+            <td style="white-space:nowrap;">${escapeHTML(item.platform)}</td>
             <td><span class="pill" style="background:${style.bg};color:${style.color};">${style.label}</span></td>
             <td>${escapeHTML(item.reason || '—')}</td>
-            <td class="muted">${escapeHTML(item.checked_at || '—')}</td>
-            <td>${qrBtn}<button type="button" class="btn-edit btn-cookie-edit" data-platform="${escapeHTML(item.platform)}">手动更新</button></td>
+            <td class="muted" style="white-space:nowrap;">${escapeHTML(item.checked_at || '—')}</td>
+            <td>
+                <div class="cred-row-actions">
+                    ${qrBtn}
+                    <button type="button" class="btn-edit btn-cred-edit" data-platform="${escapeHTML(item.platform)}">手动更新</button>
+                    <button type="button" class="btn-delete btn-cred-clear" data-platform="${escapeHTML(item.platform)}">清除</button>
+                </div>
+            </td>
         </tr>
     `;
     }).join('');
@@ -563,11 +586,14 @@ function renderCookieHealth(cookiesMap, platformsList, qrPlatformsList) {
             <tbody>${rows}</tbody>
         </table>
     `;
-    cookieHealthContainer.querySelectorAll('.btn-cookie-qr').forEach(btn => {
+    cookieHealthContainer.querySelectorAll('.btn-cred-qr').forEach(btn => {
         btn.addEventListener('click', () => openQrCookieModal(btn.dataset.platform));
     });
-    cookieHealthContainer.querySelectorAll('.btn-cookie-edit').forEach(btn => {
+    cookieHealthContainer.querySelectorAll('.btn-cred-edit').forEach(btn => {
         btn.addEventListener('click', () => openCookieModal(btn.dataset.platform));
+    });
+    cookieHealthContainer.querySelectorAll('.btn-cred-clear').forEach(btn => {
+        btn.addEventListener('click', () => clearPlatformCookie(btn.dataset.platform));
     });
 }
 
@@ -1624,19 +1650,20 @@ document.getElementById('import-form').addEventListener('submit', async (event) 
     }
 });
 
-document.getElementById('open-cookie-btn').addEventListener('click', () => openCookieModal());
-document.getElementById('open-qr-cookie-btn').addEventListener('click', () => openQrCookieModal());
+document.getElementById('open-cred-btn').addEventListener('click', () => openCookieModal());
+document.getElementById('open-qr-cred-btn').addEventListener('click', () => openQrCookieModal());
 qrPlatformSelect.addEventListener('change', () => startQrSessionForPlatform(qrPlatformSelect.value));
 qrRefreshBtn.addEventListener('click', () => startQrSessionForPlatform(qrPlatformSelect.value));
 qrCloseBtn.addEventListener('click', () => closeQrCookieModal());
 qrCookieModal.addEventListener('click', (e) => { if (e.target === qrCookieModal) closeQrCookieModal(); });
-document.getElementById('cancel-cookie-btn').addEventListener('click', () => cookieModal.classList.remove('show'));
+document.getElementById('cancel-cred-btn').addEventListener('click', () => cookieModal.classList.remove('show'));
+document.getElementById('clear-cred-btn').addEventListener('click', () => clearPlatformCookie(cookiePlatformSelect.value));
 cookieModal.addEventListener('click', (e) => { if (e.target === cookieModal) cookieModal.classList.remove('show'); });
-document.getElementById('cookie-form').addEventListener('submit', async (event) => {
+document.getElementById('cred-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     const platform = cookiePlatformSelect.value;
-    const cookie = document.getElementById('cookie-value').value.trim();
-    const btn = document.getElementById('submit-cookie-btn');
+    const cookie = document.getElementById('cred-value').value.trim();
+    const btn = document.getElementById('submit-cred-btn');
     btn.disabled = true;
     btn.textContent = '保存中...';
     try {

@@ -65,6 +65,8 @@ th {
     font-size: 0.9rem;
 }
 .pill {
+    display: inline-block;
+    white-space: nowrap;
     padding: 2px 8px;
     border-radius: 999px;
     background: rgba(56, 189, 248, 0.15);
@@ -572,11 +574,21 @@ button:hover {
     max-height: 260px;
     overflow: auto;
 }
-.cookie-header-actions {
+.cred-header-actions {
     display: flex;
     gap: 8px;
     flex-wrap: wrap;
     align-items: center;
+}
+.cred-row-actions {
+    display: flex;
+    gap: 6px;
+    flex-wrap: nowrap;
+    align-items: center;
+}
+.cred-row-actions button {
+    white-space: nowrap;
+    margin-right: 0;
 }
 .qr-modal-content {
     max-width: 480px;

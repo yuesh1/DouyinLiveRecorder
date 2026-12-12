@@ -93,16 +93,16 @@
             </form>
         </section>
     </div>
-    <section id="cookie-health-section" hidden>
+    <section id="cred-health-section" hidden>
         <div class="section-header">
             <h2>Cookie 健康状态与热更新</h2>
-            <div class="cookie-header-actions">
-                <button type="button" id="open-qr-cookie-btn" class="btn-small" style="background:#0ea5e9;color:white;margin-right:0;">📱 扫码获取 Cookie</button>
-                <button type="button" id="open-cookie-btn" class="btn-small" style="background:#8b5cf6;color:white;margin-right:0;">手动更新 / 添加 Cookie</button>
+            <div class="cred-header-actions">
+                <button type="button" id="open-qr-cred-btn" class="btn-small" style="background:#0ea5e9;color:white;margin-right:0;">📱 扫码获取 Cookie</button>
+                <button type="button" id="open-cred-btn" class="btn-small" style="background:#8b5cf6;color:white;margin-right:0;">手动更新 / 添加 Cookie</button>
             </div>
         </div>
-        <div id="cookie-section-alert" role="status"></div>
-        <div id="cookie-health-container" class="table-scroll"></div>
+        <div id="cred-section-alert" role="status"></div>
+        <div id="cred-health-container" class="table-scroll"></div>
     </section>
     <section id="basic-settings-section">
         <div class="section-header">
@@ -339,31 +339,32 @@
     </div>
 </div>
 
-<!-- Cookie 热更新模态框 -->
-<div id="cookie-modal" class="modal">
+<!-- 平台登录凭证（Cookie）热更新模态框（避免使用 cookie-* ID 以防被广告拦截器误隐藏） -->
+<div id="cred-modal" class="modal">
     <div class="modal-content">
         <div class="modal-header">更新平台 Cookie</div>
-        <p class="muted" style="margin-top:-8px;">仅写入配置文件并立即触发健康复检，页面不会回显明文 Cookie。留空提交可清除该平台 Cookie。</p>
-        <div id="cookie-modal-alert"></div>
-        <form id="cookie-form">
+        <p class="muted" style="margin-top:-8px;">仅写入配置文件并立即触发健康复检，页面不会回显明文 Cookie。点击「清除该平台」或留空提交可删除已保存的 Cookie。</p>
+        <div id="cred-modal-alert"></div>
+        <form id="cred-form">
             <div>
-                <label for="cookie-platform">选择平台</label>
-                <select id="cookie-platform" required></select>
+                <label for="cred-platform">选择平台</label>
+                <select id="cred-platform" required></select>
             </div>
             <div>
-                <label for="cookie-value">Cookie 内容</label>
-                <textarea id="cookie-value" rows="5" placeholder="粘贴浏览器复制的完整 Cookie 字符串"></textarea>
+                <label for="cred-value">Cookie 内容</label>
+                <textarea id="cred-value" rows="5" placeholder="粘贴浏览器复制的完整 Cookie 字符串"></textarea>
             </div>
             <div class="modal-footer">
-                <button type="button" id="cancel-cookie-btn" style="background:var(--muted);width:auto;padding:8px 16px;">取消</button>
-                <button type="submit" id="submit-cookie-btn" style="width:auto;padding:8px 18px;">保存并生效</button>
+                <button type="button" id="clear-cred-btn" class="btn-delete" style="width:auto;padding:8px 14px;margin-right:auto;">清除该平台</button>
+                <button type="button" id="cancel-cred-btn" style="background:var(--muted);width:auto;padding:8px 16px;">取消</button>
+                <button type="submit" id="submit-cred-btn" style="width:auto;padding:8px 18px;">保存并生效</button>
             </div>
         </form>
     </div>
 </div>
 
 <!-- 扫码获取 Cookie 模态框 -->
-<div id="qr-cookie-modal" class="modal">
+<div id="qr-cred-modal" class="modal">
     <div class="modal-content qr-modal-content">
         <div class="modal-header">扫码登录自动获取 Cookie</div>
         <p class="muted" style="margin-top:-8px;">使用对应平台手机 App 扫描下方二维码，确认登录后后台将自动提取完整 Cookie 并热写入配置（页面不会暴露明文 Cookie）。</p>
