@@ -383,6 +383,60 @@
             background: rgba(251, 113, 133, 0.2);
             color: #fb7185;
         }
+        .pill-warn {
+            background: rgba(245, 158, 11, 0.18);
+            color: #fbbf24;
+        }
+        .pill-error {
+            background: rgba(251, 113, 133, 0.2);
+            color: #fb7185;
+        }
+        .btn-check {
+            background: #0ea5e9;
+            color: white;
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-size: 0.85rem;
+            width: auto;
+            margin-right: 4px;
+        }
+        .btn-check:hover {
+            opacity: 0.85;
+        }
+        .meta-badges {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin-top: 3px;
+            align-items: center;
+        }
+        .meta-chip {
+            padding: 1px 6px;
+            border-radius: 4px;
+            font-size: 0.74rem;
+            background: rgba(148, 163, 184, 0.14);
+            color: var(--muted);
+        }
+        .settings-grid {
+            display: grid;
+            gap: 12px;
+            grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        }
+        .checkbox-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 16px;
+            align-items: center;
+            padding: 4px 0;
+        }
+        .checkbox-row label {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            cursor: pointer;
+            color: var(--text);
+            font-size: 0.9rem;
+        }
         .pagination {
             display: flex;
             align-items: center;
@@ -472,6 +526,7 @@
                     <option value="recording">正在录制</option>
                     <option value="active">监控中</option>
                     <option value="paused">已暂停</option>
+                    <option value="error">检测异常</option>
                 </select>
                 <button id="toggle-select-btn" class="btn-small">批量操作</button>
                 <button id="select-all-btn" class="btn-small" style="display:none;">全选</button>
@@ -518,6 +573,70 @@
         </div>
         <div id="cookie-section-alert" role="status"></div>
         <div id="cookie-health-container" class="table-scroll"></div>
+    </section>
+    <section id="basic-settings-section">
+        <div class="section-header">
+            <h2>常用录制与推送设置</h2>
+            <button type="button" id="test-push-btn" class="btn-small" style="background:#10b981;color:white;margin-right:0;">🔔 测试推送通知</button>
+        </div>
+        <div id="basic-settings-alert" role="status"></div>
+        <form id="basic-settings-form">
+            <div class="settings-grid">
+                <div>
+                    <label for="bs-delay">循环检测间隔（秒）</label>
+                    <input id="bs-delay" type="number" min="10" max="86400" step="1" required>
+                </div>
+                <div>
+                    <label for="bs-quality">默认录制画质</label>
+                    <select id="bs-quality">
+                        <option value="原画">原画</option>
+                        <option value="蓝光">蓝光</option>
+                        <option value="超清">超清</option>
+                        <option value="高清">高清</option>
+                        <option value="标清">标清</option>
+                        <option value="流畅">流畅</option>
+                    </select>
+                </div>
+                <div>
+                    <label for="bs-format">视频保存格式</label>
+                    <select id="bs-format">
+                        <option value="ts">TS（推荐防损坏）</option>
+                        <option value="mp4">MP4</option>
+                        <option value="mkv">MKV</option>
+                        <option value="flv">FLV</option>
+                        <option value="mp3音频">MP3 音频</option>
+                        <option value="m4a音频">M4A 音频</option>
+                    </select>
+                </div>
+                <div>
+                    <label for="bs-split-seconds">分段时长（秒）</label>
+                    <input id="bs-split-seconds" type="number" min="60" max="43200" step="60" required>
+                </div>
+                <div>
+                    <label for="bs-disk-limit">磁盘剩余阈值（GB）</label>
+                    <input id="bs-disk-limit" type="number" min="0.5" max="1000" step="0.5" required>
+                </div>
+                <div>
+                    <label for="bs-max-threads">网络并发线程数</label>
+                    <input id="bs-max-threads" type="number" min="1" max="20" step="1" required>
+                </div>
+                <div style="grid-column: span 2;">
+                    <label for="bs-push-channels">推送渠道（可选：微信|钉钉|tg|邮箱|bark|ntfy|pushplus|server酱）</label>
+                    <input id="bs-push-channels" type="text" placeholder="留空表示关闭推送，多个可用逗号分隔">
+                </div>
+            </div>
+            <div class="checkbox-row">
+                <label><input id="bs-split-enabled" type="checkbox" class="checkbox"> 开启分段录制</label>
+                <label><input id="bs-convert-mp4" type="checkbox" class="checkbox"> 录完自动转 MP4</label>
+                <label><input id="bs-push-start" type="checkbox" class="checkbox"> 开播推送</label>
+                <label><input id="bs-push-end" type="checkbox" class="checkbox"> 关播推送</label>
+                <label><input id="bs-notify-only" type="checkbox" class="checkbox"> 仅推送不录制</label>
+            </div>
+            <div class="toolbar" style="margin-bottom:0;">
+                <button type="submit" id="bs-save-btn" class="btn-small">保存设置（热生效）</button>
+                <span class="muted">修改将在 3 秒内自动生效，无需重启容器。</span>
+            </div>
+        </form>
     </section>
     <section id="nas-settings-section" hidden>
         <h2>fnOS 归档设置</h2>
@@ -1025,6 +1144,43 @@
     let cachedArchiveStatus = null;
     let recordingsPage = 1;
     let logsRequestId = 0;
+    let basicSettingsDirty = false;
+    let probeRetryTimer = null;
+
+    const basicSettingsForm = document.getElementById('basic-settings-form');
+    const basicSettingsAlert = document.getElementById('basic-settings-alert');
+    const testPushBtn = document.getElementById('test-push-btn');
+
+    function formatRelativeTime(isoStr) {
+        if (!isoStr) return '';
+        const dt = new Date(isoStr);
+        if (Number.isNaN(dt.getTime())) return '';
+        const diffSec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
+        if (diffSec < 10) return '刚刚';
+        if (diffSec < 60) return `${diffSec}秒前`;
+        const diffMin = Math.floor(diffSec / 60);
+        if (diffMin < 60) return `${diffMin}分钟前`;
+        const diffHr = Math.floor(diffMin / 60);
+        if (diffHr < 24) return `${diffHr}小时前`;
+        return dt.toLocaleString('zh-CN');
+    }
+
+    function renderBasicSettings(settings) {
+        if (!settings || basicSettingsDirty) return;
+        document.getElementById('bs-delay').value = settings.delay_seconds ?? 600;
+        document.getElementById('bs-quality').value = settings.default_quality || '原画';
+        document.getElementById('bs-format').value = settings.video_format || 'ts';
+        document.getElementById('bs-split-seconds').value = settings.split_seconds ?? 1800;
+        document.getElementById('bs-disk-limit').value = settings.disk_limit_gb ?? 1.0;
+        document.getElementById('bs-max-threads').value = settings.max_threads ?? 3;
+        document.getElementById('bs-push-channels').value = settings.push_channels || '';
+        document.getElementById('bs-split-enabled').checked = Boolean(settings.split_enabled);
+        document.getElementById('bs-convert-mp4').checked = Boolean(settings.convert_to_mp4);
+        document.getElementById('bs-push-start').checked = Boolean(settings.push_on_start);
+        document.getElementById('bs-push-end').checked = Boolean(settings.push_on_end);
+        document.getElementById('bs-notify-only').checked = Boolean(settings.notify_only);
+        testPushBtn.style.display = settings.test_push_available ? 'inline-block' : 'none';
+    }
 
     function renderDiskMeter(status) {
         if (typeof status.disk_total_gb !== 'number' || status.disk_total_gb <= 0) {
@@ -1125,9 +1281,11 @@
         const statusFilter = document.getElementById('room-status-filter')?.value || 'all';
         const filtered = cachedRooms.filter(room => {
             const isRecording = cachedLiveByUrl.has(room.url);
+            const hasError = !room.commented && room.health && Number(room.health.consecutive_errors || 0) > 0;
             if (statusFilter === 'recording' && !isRecording) return false;
             if (statusFilter === 'active' && room.commented) return false;
             if (statusFilter === 'paused' && !room.commented) return false;
+            if (statusFilter === 'error' && !hasError) return false;
             if (keyword) {
                 const hay = `${room.anchor || ''} ${room.url || ''} ${room.quality || ''}`.toLowerCase();
                 if (!hay.includes(keyword)) return false;
@@ -1143,23 +1301,40 @@
 
         const rows = filtered.map(room => {
             const liveInfo = cachedLiveByUrl.get(room.url);
+            const health = room.health || null;
+            const errCount = (!room.commented && health) ? Number(health.consecutive_errors || 0) : 0;
             let statusHtml = room.commented
                 ? '<span class="pill">已暂停</span>'
                 : '<span class="pill" style="background:rgba(74,222,128,0.15);color:var(--success);">监控中</span>';
             if (liveInfo) {
                 const rate = liveInfo.bitrate ? ` · ${escapeHTML(liveInfo.bitrate)}` : '';
                 statusHtml = `<span class="pill pill-live">● 录制中${rate}</span>`;
+            } else if (errCount > 0) {
+                const errHint = escapeHTML(health.last_error || '检测异常');
+                statusHtml = `<span class="pill pill-error" title="${errHint}">异常 (${errCount}次)</span>`;
+            }
+            let healthSub = '';
+            if (health && health.last_checked_at && !room.commented) {
+                const rel = formatRelativeTime(health.last_checked_at);
+                const errLine = errCount > 0 && health.last_error
+                    ? ` · ${escapeHTML(health.last_error.slice(0, 36))}`
+                    : '';
+                healthSub = `<div class="muted" title="最近检测：${escapeHTML(health.last_checked_at)}">检测: ${escapeHTML(rel)}${errLine}</div>`;
             }
             const checkedAttr = selectedRooms.has(room.url) ? 'checked' : '';
+            const checkBtnHtml = !room.commented
+                ? `<button class="btn-check" data-url="${escapeHTML(room.url)}" data-anchor="${escapeHTML(room.anchor || '未命名')}">检测</button>`
+                : '';
             return `
             <tr>
                 ${batchMode ? `<td><input type="checkbox" class="checkbox room-checkbox" data-url="${escapeHTML(room.url)}" ${checkedAttr}></td>` : ''}
                 <td>${escapeHTML(room.anchor || '未命名')}</td>
                 <td>${escapeHTML(room.quality)}</td>
-                <td>${statusHtml}</td>
+                <td><div>${statusHtml}</div>${healthSub}</td>
                 <td>${externalLink(room.url, '打开')}</td>
                 <td>
                     <div class="action-buttons">
+                        ${checkBtnHtml}
                         <button class="btn-toggle" data-url="${escapeHTML(room.url)}" data-anchor="${escapeHTML(room.anchor || '未命名')}" data-commented="${room.commented}">
                             ${room.commented ? '恢复' : '暂停'}
                         </button>
@@ -1186,11 +1361,34 @@
             </table>
         `;
 
+        roomsContainer.querySelectorAll('.btn-check').forEach(btn => btn.addEventListener('click', handleCheckNow));
         roomsContainer.querySelectorAll('.btn-delete').forEach(btn => btn.addEventListener('click', handleDelete));
         roomsContainer.querySelectorAll('.btn-toggle').forEach(btn => btn.addEventListener('click', handleToggle));
         roomsContainer.querySelectorAll('.btn-edit').forEach(btn => btn.addEventListener('click', handleEdit));
         roomsContainer.querySelectorAll('.room-checkbox').forEach(cb => cb.addEventListener('change', handleRoomCheckboxChange));
         updateSelectedCountText();
+    }
+
+    async function handleCheckNow(event) {
+        const btn = event.currentTarget;
+        const url = btn.dataset.url;
+        const anchor = btn.dataset.anchor;
+        btn.disabled = true;
+        btn.textContent = '触发中...';
+        try {
+            await fetchJSON('/api/rooms/check_now', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url })
+            });
+            setAlert(`已触发「${anchor}」立即重新检测 🔄`);
+            setTimeout(() => refreshAll(), 1800);
+        } catch (error) {
+            setAlert(`立即检测失败: ${error.message}`, 'error');
+        } finally {
+            btn.disabled = false;
+            btn.textContent = '检测';
+        }
     }
 
     function renderConfig(config) {
@@ -1287,6 +1485,18 @@
                   `<button class="btn-delete btn-rec-delete" data-path="${escapeHTML(rec.path)}" data-filename="${escapeHTML(rec.filename)}">删除</button>`
                 : '—';
             const extBadge = ext ? `<span class="ext-badge">${escapeHTML(ext)}</span>` : '';
+            const metaChips = [];
+            if (rec.playable) {
+                metaChips.push(`<span class="meta-chip">${escapeHTML(rec.size_mb)} MB</span>`);
+                if (rec.probed) {
+                    if (rec.media_valid === false) {
+                        metaChips.push(`<span class="pill pill-warn">⚠ 异常/空片</span>`);
+                    } else {
+                        if (rec.duration_text) metaChips.push(`<span class="meta-chip">⏱ ${escapeHTML(rec.duration_text)}</span>`);
+                        if (rec.resolution) metaChips.push(`<span class="meta-chip">${escapeHTML(rec.resolution)}</span>`);
+                    }
+                }
+            }
             return `
             <tr>
                 <td>
@@ -1295,7 +1505,7 @@
                 </td>
                 <td>
                     <div>${extBadge}${escapeHTML(rec.filename)}</div>
-                    ${rec.playable ? `<div class="file-size">${escapeHTML(rec.size_mb)} MB</div>` : ''}
+                    ${metaChips.length ? `<div class="meta-badges">${metaChips.join('')}</div>` : ''}
                 </td>
                 <td>${rec.modified ? new Date(rec.modified.replace(' ', 'T')).toLocaleString('zh-CN') : '—'}</td>
                 ${nasEnabled ? `<td>${renderArchiveState(rec.archive)}</td>` : ''}
@@ -1498,7 +1708,18 @@
         }
 
         if (recordings.status === 'fulfilled') {
-            renderRecordings(recordings.value.recordings || [], status);
+            const list = recordings.value.recordings || [];
+            renderRecordings(list, status);
+            // 若仍有文件正在后台 ffprobe 探测元数据，2 秒后自动补刷一次
+            if (probeRetryTimer) {
+                clearTimeout(probeRetryTimer);
+                probeRetryTimer = null;
+            }
+            if (currentTab === 'recordings' && list.some(r => r.probed === false)) {
+                probeRetryTimer = setTimeout(() => {
+                    if (currentTab === 'recordings' && !authRequired) loadRecordings();
+                }, 2200);
+            }
         } else {
             recordingsContainer.textContent = '录制历史加载失败，请稍后重试。';
         }
@@ -1607,12 +1828,13 @@
     async function refreshAll() {
         if (authRequired) return;
         try {
-            const [status, live, rooms, config, cookiesHealth] = await Promise.all([
+            const [status, live, rooms, config, cookiesHealth, basicSettings] = await Promise.all([
                 fetchJSON('/api/status'),
                 fetchJSON('/api/live'),
                 fetchJSON('/api/rooms'),
                 fetchJSON('/api/config'),
-                fetchJSON('/api/cookies/health')
+                fetchJSON('/api/cookies/health'),
+                fetchJSON('/api/settings/basic')
             ]);
             const diskText = typeof status.disk_free_gb === 'number' && status.disk_free_gb >= 0
                 ? ` | 剩余空间 ${status.disk_free_gb} GB`
@@ -1627,6 +1849,7 @@
             renderLive(liveList);
             renderRooms(rooms.rooms || []);
             renderCookieHealth(cookiesHealth.cookies || {}, cookiesHealth.platforms || []);
+            renderBasicSettings(basicSettings.settings || null);
             renderConfig(config.config || {});
             nasEnabled = Boolean(status.nas_enabled);
             nasSettingsSection.hidden = !status.nas_settings_available;
@@ -2054,6 +2277,71 @@
     document.getElementById('rec-page-size').addEventListener('change', () => {
         recordingsPage = 1;
         renderRecordings(cachedRecordings, cachedArchiveStatus);
+    });
+
+    basicSettingsForm.addEventListener('input', () => { basicSettingsDirty = true; });
+    basicSettingsForm.addEventListener('change', () => { basicSettingsDirty = true; });
+    basicSettingsForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const btn = document.getElementById('bs-save-btn');
+        btn.disabled = true;
+        btn.textContent = '保存中...';
+        try {
+            const payload = {
+                delay_seconds: Number(document.getElementById('bs-delay').value),
+                default_quality: document.getElementById('bs-quality').value,
+                video_format: document.getElementById('bs-format').value,
+                split_seconds: Number(document.getElementById('bs-split-seconds').value),
+                disk_limit_gb: Number(document.getElementById('bs-disk-limit').value),
+                max_threads: Number(document.getElementById('bs-max-threads').value),
+                push_channels: document.getElementById('bs-push-channels').value.trim(),
+                split_enabled: document.getElementById('bs-split-enabled').checked,
+                convert_to_mp4: document.getElementById('bs-convert-mp4').checked,
+                push_on_start: document.getElementById('bs-push-start').checked,
+                push_on_end: document.getElementById('bs-push-end').checked,
+                notify_only: document.getElementById('bs-notify-only').checked
+            };
+            const data = await fetchJSON('/api/settings/basic', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            basicSettingsDirty = false;
+            renderBasicSettings(data.settings);
+            setAlert('常用设置已保存，将在 3 秒内自动热生效 ✅', 'success', basicSettingsAlert);
+        } catch (error) {
+            setAlert(`保存失败: ${error.message}`, 'error', basicSettingsAlert);
+        } finally {
+            btn.disabled = false;
+            btn.textContent = '保存设置（热生效）';
+        }
+    });
+
+    testPushBtn.addEventListener('click', async () => {
+        testPushBtn.disabled = true;
+        const origText = testPushBtn.textContent;
+        testPushBtn.textContent = '发送测试中...';
+        try {
+            const data = await fetchJSON('/api/push/test', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: '{}'
+            });
+            const r = data.result;
+            const summary = (r.channels || [])
+                .map(c => `${c.channel}:${c.ok ? '成功' : '失败(' + (c.detail || '请检查配置') + ')'}`)
+                .join('；');
+            setAlert(
+                `测试推送完成（成功 ${r.success_count} / 失败 ${r.error_count}）：${summary}`,
+                r.error_count === 0 ? 'success' : 'error',
+                basicSettingsAlert
+            );
+        } catch (error) {
+            setAlert(`测试推送失败: ${error.message}`, 'error', basicSettingsAlert);
+        } finally {
+            testPushBtn.disabled = false;
+            testPushBtn.textContent = origText;
+        }
     });
 
     document.getElementById('refresh-logs-btn').addEventListener('click', loadLogs);

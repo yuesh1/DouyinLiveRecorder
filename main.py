@@ -35,7 +35,7 @@ from src import spider, stream
 from src.cookie_health import CookieHealthMonitor
 from src.dashboard import DashboardServer, DashboardState
 from src.dashboard_auth import DashboardAuth
-from src.lifecycle import RoomLifecycleController, atomic_write_lines, normalize_url
+from src.lifecycle import RoomHealthTracker, RoomLifecycleController, atomic_write_lines, normalize_url
 from src.nas_recording import finalize_native_recording
 from src.proxy import ProxyDetector
 from src.shutdown import ShutdownCoordinator, stop_process_gracefully
@@ -75,6 +75,7 @@ nas_settings = None
 nas_restart_at: float | None = None
 shutdown_coordinator = ShutdownCoordinator()
 lifecycle = RoomLifecycleController()
+room_health = RoomHealthTracker()
 running_list_lock = threading.Lock()
 empty_url_prompt_logged = False
 disk_guard = DiskGuard(logger=logger)
@@ -215,6 +216,7 @@ def perform_graceful_shutdown() -> None:
 
 def on_dashboard_urls_stopped(urls: list[str]) -> None:
     lifecycle.mark_stopped(urls)
+    room_health.clear(urls)
     for url in urls:
         norm = normalize_url(url)
         if norm and norm not in url_comments:
@@ -667,6 +669,69 @@ def push_message(record_name: str, live_url: str, content: str) -> None:
                       f' 成功{len(result["success"])}, 失败{len(result["error"])}')
             except Exception as e:
                 color_obj.print_colored(f"直播消息推送到{platform}失败: {e}", color_obj.RED)
+
+
+def test_push_channels() -> dict[str, Any]:
+    """触发一次面向所有已启用推送渠道的测试消息，返回逐渠道结果。"""
+    configured_channels = (globals().get('live_status_push') or '').strip()
+    if not configured_channels:
+        raise ValueError("尚未配置任何推送渠道（请在「常用录制与推送设置」中填写推送渠道）")
+
+    now_str = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    test_title = "DouyinLiveRecorder 推送连通性测试"
+    test_content = f"这是一条来自 DouyinLiveRecorder Web 控制台的测试通知，说明当前推送通道正常。\n测试时间：{now_str}"
+
+    push_functions = {
+        '微信': lambda: xizhi(xizhi_api_url, test_title, test_content),
+        '钉钉': lambda: dingtalk(dingtalk_api_url, test_content, dingtalk_phone_num, dingtalk_is_atall),
+        '邮箱': lambda: send_email(
+            email_host, login_email, email_password, sender_email, sender_name,
+            to_email, test_title, test_content, smtp_port, open_smtp_ssl
+        ),
+        'TG': lambda: tg_bot(tg_chat_id, tg_token, test_content),
+        'BARK': lambda: bark(
+            bark_msg_api, title=test_title, content=test_content, level=bark_msg_level, sound=bark_msg_ring
+        ),
+        'NTFY': lambda: ntfy(
+            ntfy_api, title=test_title, content=test_content, tags=ntfy_tags, action_url="", email=ntfy_email
+        ),
+        'SERVER酱': lambda: server_chan(server_chan_key, test_title, test_content),
+        'PUSHPLUS': lambda: pushplus(pushplus_token, test_title, test_content),
+    }
+
+    results: list[dict[str, Any]] = []
+    upper_channels = configured_channels.upper()
+    for platform, func in push_functions.items():
+        if platform not in upper_channels:
+            continue
+        try:
+            res = func() or {}
+            ok_cnt = len(res.get("success") or [])
+            err_list = res.get("error") or []
+            results.append({
+                "channel": platform,
+                "ok": ok_cnt > 0 and len(err_list) == 0,
+                "success": ok_cnt,
+                "error": len(err_list),
+                "detail": "" if ok_cnt > 0 and not err_list else str(err_list[:1] or "未配置该渠道密钥/链接"),
+            })
+        except Exception as exc:
+            results.append({
+                "channel": platform,
+                "ok": False,
+                "success": 0,
+                "error": 1,
+                "detail": str(exc)[:160],
+            })
+
+    if not results:
+        raise ValueError(f"未识别到支持的推送渠道：{configured_channels}")
+
+    return {
+        "channels": results,
+        "success_count": sum(1 for r in results if r["ok"]),
+        "error_count": sum(1 for r in results if not r["ok"]),
+    }
 
 
 def run_script(command: str) -> None:
@@ -1487,11 +1552,18 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                     if not port_info.get("anchor_name", ''):
                         print(f'序号{count_variable} 网址内容获取失败,进行重试中...获取失败的地址是:{url_data}')
                         cookie_monitor.record_outcome(platform, failed=True, error_hint="未获取到直播间信息")
+                        room_health.record_check(record_url, state="error", platform=platform, error="未获取到直播间信息")
                         with max_request_lock:
                             error_count += 1
                             error_window.append(1)
                     else:
                         cookie_monitor.record_outcome(platform, failed=False)
+                        room_health.record_check(
+                            record_url,
+                            state="live" if port_info.get("is_live") else "offline",
+                            platform=platform,
+                            title=str(port_info.get("title") or ""),
+                        )
                         anchor_name = clean_name(anchor_name)
                         record_name = f'序号{count_variable} {anchor_name}'
 
@@ -2069,6 +2141,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                 except Exception as e:
                     logger.error(f"错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
                     cookie_monitor.record_outcome(platform, failed=True, error_hint=str(e))
+                    room_health.record_check(record_url, state="error", platform=platform, error=str(e))
                     with max_request_lock:
                         error_count += 1
                         error_window.append(1)
@@ -2108,7 +2181,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                 else:
                     x = num
 
-                # 这里是正常循环（每秒检查暂停/删除/停机状态，避免长时间僵死等待）
+                # 这里是正常循环（每秒检查暂停/删除/停机/立即重检状态，避免长时间僵死等待）
                 while x > 0:
                     if (
                         lifecycle.should_stop_url(record_url)
@@ -2118,6 +2191,9 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                         print(f"\n[{anchor_name or record_url}]已被暂停/删除或请求停止,监控线程退出")
                         clear_record_info(f'序号{count_variable} {anchor_name or record_url}', record_url)
                         return
+                    if lifecycle.consume_check_now(record_url):
+                        print(f"\n[{anchor_name or record_url}]收到立即检测请求，立即重新检测")
+                        break
                     x = x - 1
                     if loop_time:
                         print(f'\r{anchor_name}循环等待{x}秒 ', end="")
@@ -2514,6 +2590,9 @@ while True:
                 cookie_monitor=cookie_monitor,
                 auth=dashboard_auth,
                 log_dir=f'{script_path}/logs',
+                room_health=room_health,
+                on_check_now=lifecycle.request_check_now,
+                test_push_fn=test_push_channels,
                 on_urls_stopped=on_dashboard_urls_stopped,
                 on_urls_resumed=on_dashboard_urls_resumed,
             )

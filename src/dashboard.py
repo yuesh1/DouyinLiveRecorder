@@ -17,7 +17,8 @@ from socketserver import ThreadingMixIn, TCPServer
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from .lifecycle import atomic_write_lines, normalize_url
+from .lifecycle import RoomHealthTracker, atomic_write_lines, normalize_url
+from .media_probe import MediaProbeCache
 
 if TYPE_CHECKING:
     from .cookie_health import CookieHealthMonitor
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 
 
 QUALITY_CHOICES = ("原画", "蓝光", "超清", "高清", "标清", "流畅")
+VIDEO_FORMAT_CHOICES = ("ts", "mkv", "flv", "mp4", "mp3音频", "m4a音频")
 VIDEO_CONTENT_TYPES = {
     '.ts': 'video/mp2t',
     '.mp4': 'video/mp4',
@@ -93,6 +95,10 @@ class DashboardState:
     cookie_monitor: CookieHealthMonitor | None = None
     auth: DashboardAuth | None = None
     log_dir: Optional[str] = None
+    room_health: RoomHealthTracker | None = None
+    on_check_now: Callable[[str], bool] | None = None
+    test_push_fn: Callable[[], Dict[str, Any]] | None = None
+    media_probe: MediaProbeCache = field(default_factory=MediaProbeCache)
     on_urls_stopped: Callable[[List[str]], None] | None = None
     on_urls_resumed: Callable[[List[str]], None] | None = None
     config_file_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -162,7 +168,29 @@ class DashboardState:
     def list_rooms(self) -> List[Dict[str, Any]]:
         with self.url_file_lock:
             lines = self._read_lines_locked()
-        return self._parse_rooms_from_lines(lines)
+        rooms = self._parse_rooms_from_lines(lines)
+        if self.room_health is not None:
+            for room in rooms:
+                room["health"] = self.room_health.get(room["url"])
+        return rooms
+
+    def trigger_room_check_now(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """触发指定直播间立即跳过休眠进行一次重新检测。"""
+        url = normalize_url(payload.get("url") or "")
+        if not url:
+            raise ValueError("直播间地址不能为空")
+        rooms = self.list_rooms()
+        target = next((r for r in rooms if r["url"] == url), None)
+        if not target:
+            raise ValueError("未找到该直播间")
+        if target["commented"]:
+            raise ValueError("该直播间当前已暂停，请先恢复监控")
+        if self.on_check_now is None:
+            raise ValueError("当前环境不支持立即检测")
+        scheduled = self.on_check_now(url)
+        if not scheduled:
+            raise ValueError("直播间已停止监控，无法立即检测")
+        return {"ok": True, "url": url, "anchor": target.get("anchor", "")}
 
     def add_room(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         url = normalize_url(payload.get("url") or "")
@@ -523,6 +551,194 @@ class DashboardState:
             })
         return result
 
+    def _update_ini_options_locked(self, updates_by_section: Dict[str, Dict[str, str]]) -> None:
+        """在持 config_file_lock 下保注释原子更新 config.ini 指定段与键值。"""
+        try:
+            with open(self.config_path, "r", encoding=self.encoding, errors="ignore") as f:
+                lines = f.readlines()
+        except FileNotFoundError:
+            lines = []
+
+        for section_name, kv_map in updates_by_section.items():
+            remaining = {k.lower(): (k, v) for k, v in kv_map.items()}
+            in_section = False
+            section_found = False
+            section_end = len(lines)
+
+            for idx, raw_line in enumerate(lines):
+                stripped = raw_line.strip()
+                if stripped.startswith("[") and stripped.endswith("]"):
+                    if in_section:
+                        section_end = idx
+                        break
+                    if stripped[1:-1].strip() == section_name:
+                        in_section = True
+                        section_found = True
+                    continue
+                if in_section and not stripped.startswith(("#", ";")) and "=" in raw_line:
+                    key_part = raw_line.split("=", 1)[0].strip()
+                    key_lower = key_part.lower()
+                    if key_lower in remaining:
+                        _, new_val = remaining.pop(key_lower)
+                        lines[idx] = f"{key_part} = {new_val}\n" if new_val != "" else f"{key_part} =\n"
+
+            if remaining:
+                new_lines = [
+                    f"{orig_k} = {val}\n" if val != "" else f"{orig_k} =\n"
+                    for orig_k, val in remaining.values()
+                ]
+                if section_found:
+                    insert_at = section_end
+                    if insert_at > 0 and not lines[insert_at - 1].endswith("\n"):
+                        lines[insert_at - 1] += "\n"
+                    lines[insert_at:insert_at] = new_lines
+                else:
+                    if lines and not lines[-1].endswith("\n"):
+                        lines[-1] += "\n"
+                    if lines and lines[-1].strip():
+                        lines.append("\n")
+                    lines.append(f"[{section_name}]\n")
+                    lines.extend(new_lines)
+
+        atomic_write_lines(self.config_path, lines, self.encoding)
+
+    def read_basic_settings(self) -> Dict[str, Any]:
+        """读取可在网页直接编辑的常用非敏感录制与推送参数。"""
+        parser = configparser.RawConfigParser()
+        parser.optionxform = str
+        with self.config_file_lock:
+            parser.read(self.config_path, encoding=self.encoding)
+
+        def get_opt(section: str, key: str, default: str) -> str:
+            if not parser.has_section(section):
+                return default
+            key_lower = key.lower()
+            for opt_k, opt_v in parser.items(section):
+                if opt_k.lower() == key_lower:
+                    return (opt_v or "").strip()
+            return default
+
+        def as_int(raw: str, default: int) -> int:
+            try:
+                return int(str(raw).strip())
+            except ValueError:
+                return default
+
+        def as_float(raw: str, default: float) -> float:
+            try:
+                return float(str(raw).strip())
+            except ValueError:
+                return default
+
+        def as_bool(raw: str, default: bool) -> bool:
+            s = (raw or "").strip()
+            if s == "是":
+                return True
+            if s == "否":
+                return False
+            return default
+
+        quality = get_opt("录制设置", "原画|超清|高清|标清|流畅", "原画")
+        if quality not in QUALITY_CHOICES:
+            quality = "原画"
+        fmt = get_opt("录制设置", "视频保存格式ts|mkv|flv|mp4|mp3音频|m4a音频", "ts").lower()
+        if fmt not in VIDEO_FORMAT_CHOICES:
+            fmt = "ts"
+
+        return {
+            "delay_seconds": as_int(get_opt("录制设置", "循环时间(秒)", "600"), 600),
+            "default_quality": quality,
+            "video_format": fmt,
+            "split_enabled": as_bool(get_opt("录制设置", "分段录制是否开启", "是"), True),
+            "split_seconds": as_int(get_opt("录制设置", "视频分段时间(秒)", "1800"), 1800),
+            "convert_to_mp4": as_bool(get_opt("录制设置", "录制完成后自动转为mp4格式", "是"), True),
+            "disk_limit_gb": as_float(get_opt("录制设置", "录制空间剩余阈值(gb)", "1.0"), 1.0),
+            "max_threads": as_int(get_opt("录制设置", "同一时间访问网络的线程数", "3"), 3),
+            "push_channels": get_opt("推送配置", "直播状态推送渠道", ""),
+            "push_on_start": as_bool(get_opt("推送配置", "开播推送开启(是/否)", "是"), True),
+            "push_on_end": as_bool(get_opt("推送配置", "关播推送开启(是/否)", "否"), False),
+            "notify_only": as_bool(get_opt("推送配置", "只推送通知不录制(是/否)", "否"), False),
+            "test_push_available": self.test_push_fn is not None,
+        }
+
+    def update_basic_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """校验并热保存常用非敏感录制与推送参数到 config.ini（3 秒内自动生效）。"""
+        def parse_int_range(name: str, val: Any, low: int, high: int) -> int:
+            try:
+                num = int(val)
+            except (TypeError, ValueError):
+                raise ValueError(f"{name} 必须是整数") from None
+            if not low <= num <= high:
+                raise ValueError(f"{name} 必须在 {low} 到 {high} 之间")
+            return num
+
+        def parse_float_range(name: str, val: Any, low: float, high: float) -> float:
+            try:
+                num = float(val)
+            except (TypeError, ValueError):
+                raise ValueError(f"{name} 必须是数字") from None
+            if not low <= num <= high:
+                raise ValueError(f"{name} 必须在 {low} 到 {high} 之间")
+            return round(num, 2)
+
+        def parse_bool_zh(val: Any) -> str:
+            if isinstance(val, bool):
+                return "是" if val else "否"
+            if str(val).strip().lower() in ("true", "1", "是", "yes"):
+                return "是"
+            return "否"
+
+        rec_updates: Dict[str, str] = {}
+        push_updates: Dict[str, str] = {}
+
+        if "delay_seconds" in payload:
+            rec_updates["循环时间(秒)"] = str(parse_int_range("循环时间(秒)", payload["delay_seconds"], 10, 86400))
+        if "default_quality" in payload:
+            q = str(payload["default_quality"] or "").strip()
+            if q not in QUALITY_CHOICES:
+                raise ValueError(f"不支持的默认画质: {q}")
+            rec_updates["原画|超清|高清|标清|流畅"] = q
+        if "video_format" in payload:
+            fmt = str(payload["video_format"] or "").strip().lower()
+            if fmt not in VIDEO_FORMAT_CHOICES:
+                raise ValueError(f"不支持的视频保存格式: {fmt}")
+            rec_updates["视频保存格式ts|mkv|flv|mp4|mp3音频|m4a音频"] = fmt
+        if "split_enabled" in payload:
+            rec_updates["分段录制是否开启"] = parse_bool_zh(payload["split_enabled"])
+        if "split_seconds" in payload:
+            rec_updates["视频分段时间(秒)"] = str(parse_int_range("视频分段时间(秒)", payload["split_seconds"], 60, 43200))
+        if "convert_to_mp4" in payload:
+            rec_updates["录制完成后自动转为mp4格式"] = parse_bool_zh(payload["convert_to_mp4"])
+        if "disk_limit_gb" in payload:
+            rec_updates["录制空间剩余阈值(gb)"] = str(parse_float_range("磁盘剩余阈值(GB)", payload["disk_limit_gb"], 0.5, 1000.0))
+        if "max_threads" in payload:
+            rec_updates["同一时间访问网络的线程数"] = str(parse_int_range("并发网络线程数", payload["max_threads"], 1, 20))
+
+        if "push_channels" in payload:
+            channels = str(payload["push_channels"] or "").replace("\r", "").replace("\n", "").strip()
+            if len(channels) > 120:
+                raise ValueError("推送渠道字符串过长")
+            push_updates["直播状态推送渠道"] = channels
+        if "push_on_start" in payload:
+            push_updates["开播推送开启(是/否)"] = parse_bool_zh(payload["push_on_start"])
+        if "push_on_end" in payload:
+            push_updates["关播推送开启(是/否)"] = parse_bool_zh(payload["push_on_end"])
+        if "notify_only" in payload:
+            push_updates["只推送通知不录制(是/否)"] = parse_bool_zh(payload["notify_only"])
+
+        updates: Dict[str, Dict[str, str]] = {}
+        if rec_updates:
+            updates["录制设置"] = rec_updates
+        if push_updates:
+            updates["推送配置"] = push_updates
+        if not updates:
+            raise ValueError("未提供需要更新的设置项")
+
+        with self.config_file_lock:
+            self._update_ini_options_locked(updates)
+
+        return self.read_basic_settings()
+
     def update_platform_cookie(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """热更新指定平台的 Cookie 至 config.ini（保留原注释与其他段，且不回显明文）。"""
         platform = (payload.get("platform") or "").strip()
@@ -532,51 +748,8 @@ class DashboardState:
             raise ValueError("不支持的平台名称")
 
         option_name = COOKIE_PLATFORM_KEYS[platform]
-        option_lower = option_name.lower()
-
         with self.config_file_lock:
-            try:
-                with open(self.config_path, "r", encoding=self.encoding, errors="ignore") as f:
-                    lines = f.readlines()
-            except FileNotFoundError:
-                lines = []
-
-            in_cookie_section = False
-            cookie_section_end = -1
-            replaced = False
-
-            for idx, raw_line in enumerate(lines):
-                stripped = raw_line.strip()
-                if stripped.startswith("[") and stripped.endswith("]"):
-                    if in_cookie_section:
-                        cookie_section_end = idx
-                        break
-                    if stripped[1:-1].strip() == "Cookie":
-                        in_cookie_section = True
-                    continue
-                if in_cookie_section and not stripped.startswith(("#", ";")) and "=" in raw_line:
-                    key_part = raw_line.split("=", 1)[0].strip()
-                    if key_part.lower() == option_lower:
-                        lines[idx] = f"{key_part} = {cookie_value}\n" if cookie_value else f"{key_part} =\n"
-                        replaced = True
-                        break
-
-            if not replaced:
-                new_line = f"{option_name} = {cookie_value}\n" if cookie_value else f"{option_name} =\n"
-                if in_cookie_section:
-                    insert_at = cookie_section_end if cookie_section_end != -1 else len(lines)
-                    if insert_at > 0 and not lines[insert_at - 1].endswith("\n"):
-                        lines[insert_at - 1] += "\n"
-                    lines.insert(insert_at, new_line)
-                else:
-                    if lines and not lines[-1].endswith("\n"):
-                        lines[-1] += "\n"
-                    if lines and lines[-1].strip():
-                        lines.append("\n")
-                    lines.append("[Cookie]\n")
-                    lines.append(new_line)
-
-            atomic_write_lines(self.config_path, lines, self.encoding)
+            self._update_ini_options_locked({"Cookie": {option_name: cookie_value}})
 
         # 立即同步到 CookieHealthMonitor 触发状态刷新/复检
         if self.cookie_monitor is not None:
@@ -787,7 +960,10 @@ class DashboardState:
                                 platform = path_parts[0] if len(path_parts) > 0 else "未知"
                                 anchor = path_parts[1] if len(path_parts) > 1 else "未知"
 
-                            recordings.append({
+                            probe_meta = self.media_probe.get_or_schedule(
+                                Path(filepath), stat.st_mtime_ns, file_size
+                            )
+                            item: Dict[str, Any] = {
                                 "filename": filename,
                                 "path": rel_path.replace(os.sep, '/'),  # 统一使用 / 分隔符
                                 "size": file_size,
@@ -796,7 +972,15 @@ class DashboardState:
                                 "extension": extension,
                                 "platform": platform,
                                 "anchor": anchor,
-                            })
+                                "probed": bool(probe_meta and probe_meta.get("probed")),
+                            }
+                            if probe_meta:
+                                item["duration_sec"] = probe_meta.get("duration_sec")
+                                item["duration_text"] = probe_meta.get("duration_text", "")
+                                item["resolution"] = probe_meta.get("resolution", "")
+                                item["codec"] = probe_meta.get("codec", "")
+                                item["media_valid"] = probe_meta.get("valid", True)
+                            recordings.append(item)
                         except (OSError, IOError) as e:
                             if self.logger:
                                 self.logger.warning(f"无法读取文件信息: {filepath}, 错误: {e}")
@@ -963,6 +1147,8 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 "cookies": health,
                 "platforms": self.state.list_cookie_platforms(),
             })
+        if parsed.path == "/api/settings/basic":
+            return self._json_response({"settings": self.state.read_basic_settings()})
         if parsed.path == "/api/logs":
             log_key = (query_params.get("file", ["streamget"])[0] or "streamget").strip().lower()
             level = (query_params.get("level", ["ALL"])[0] or "ALL").strip().upper()
@@ -1109,6 +1295,31 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
             except ValueError as exc:
                 return self._json_response({"error": str(exc)}, status=400)
             return self._json_response(result)
+
+        if parsed.path == "/api/rooms/check_now":
+            try:
+                result = self.state.trigger_room_check_now(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response(result)
+
+        if parsed.path == "/api/settings/basic":
+            try:
+                settings = self.state.update_basic_settings(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response({"settings": settings})
+
+        if parsed.path == "/api/push/test":
+            if self.state.test_push_fn is None:
+                return self._json_response({"error": "当前环境不支持推送测试"}, status=404)
+            try:
+                result = self.state.test_push_fn()
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            except Exception as exc:
+                return self._json_response({"error": f"推送测试失败: {exc}"}, status=500)
+            return self._json_response({"result": result})
 
         return self._json_response({"error": "未知接口"}, status=404)
 
