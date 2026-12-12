@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
@@ -37,6 +37,37 @@ VIDEO_CONTENT_TYPES = {
     '.mp3': 'audio/mpeg',
 }
 REMUX_MEDIA_EXTENSIONS = frozenset({'.ts', '.flv', '.mkv'})
+LOG_FILE_MAP = {
+    "streamget": "streamget.log",
+    "playurl": "PlayURL.log",
+}
+COOKIE_PLATFORM_KEYS = {
+    "抖音直播": "抖音cookie",
+    "快手直播": "快手cookie",
+    "TikTok直播": "tiktok_cookie",
+    "虎牙直播": "虎牙cookie",
+    "斗鱼直播": "斗鱼cookie",
+    "YY直播": "yy_cookie",
+    "B站直播": "B站cookie",
+    "小红书直播": "小红书cookie",
+    "SOOP": "sooplive_cookie",
+    "Twitch直播": "twitch_cookie",
+    "YouTube直播": "youtube_cookie",
+    "淘宝直播": "taobao_cookie",
+    "京东直播": "jd_cookie",
+}
+_LOG_SECRET_PATTERNS = (
+    (re.compile(r'(?i)(access_token|token|password|passwd|secret|sendkey|key)=([^&\s]+)'), r'\1=***'),
+    (re.compile(r'(?i)(cookie\s*[:=]\s*)([^\r\n]+)'), r'\1***'),
+    (re.compile(r'(https?://)([^/\s:@]+):([^/\s@]+)@'), r'\1\2:***@'),
+)
+
+
+def sanitize_log_line(line: str) -> str:
+    cleaned = line.rstrip("\r\n")
+    for pattern, repl in _LOG_SECRET_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    return cleaned
 
 
 @dataclass
@@ -61,8 +92,10 @@ class DashboardState:
     disk_guard: DiskGuard | None = None
     cookie_monitor: CookieHealthMonitor | None = None
     auth: DashboardAuth | None = None
+    log_dir: Optional[str] = None
     on_urls_stopped: Callable[[List[str]], None] | None = None
     on_urls_resumed: Callable[[List[str]], None] | None = None
+    config_file_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def read_config(self) -> Dict[str, Dict[str, str]]:
         parser = configparser.RawConfigParser()
@@ -283,6 +316,352 @@ class DashboardState:
             "anchor": final_anchor,
             "quality": final_quality,
             "updated": True,
+        }
+
+    def batch_import_rooms(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """批量导入多行直播间链接，单次持锁原子写盘并去重。"""
+        raw_text = payload.get("text")
+        raw_items = payload.get("items")
+        default_quality = (payload.get("quality") or "").strip() or self.default_quality_getter() or "原画"
+        if default_quality not in QUALITY_CHOICES:
+            default_quality = "原画"
+
+        candidate_lines: List[str] = []
+        if isinstance(raw_text, str):
+            candidate_lines.extend(raw_text.splitlines())
+        elif isinstance(raw_items, list):
+            for item in raw_items:
+                if isinstance(item, str):
+                    candidate_lines.append(item)
+                elif isinstance(item, dict):
+                    u = (item.get("url") or "").strip()
+                    a = (item.get("anchor") or "").strip()
+                    q = (item.get("quality") or default_quality).strip()
+                    if u:
+                        candidate_lines.append(f"{q},{u},主播: {a}" if a else f"{q},{u}")
+        else:
+            raise ValueError("请提供多行直播间链接文本")
+
+        parsed_entries: List[Tuple[str, str, str]] = []
+        errors: List[Dict[str, str]] = []
+        for idx, raw_line in enumerate(candidate_lines, start=1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            quality, url, anchor = self._parse_room_line(stripped)
+            if not any(q in stripped for q in QUALITY_CHOICES):
+                quality = default_quality
+            parsed = urlparse(url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc or "." not in parsed.netloc:
+                errors.append({"line": str(idx), "input": stripped[:120], "error": "直播间地址格式无效"})
+                continue
+            clean_anchor = (anchor or "未命名主播").replace("\r", "").replace("\n", "").strip() or "未命名主播"
+            parsed_entries.append((quality, url, clean_anchor))
+
+        if not parsed_entries and not errors:
+            raise ValueError("未检测到可导入的直播间地址")
+
+        added: List[Dict[str, str]] = []
+        skipped: List[str] = []
+        with self.url_file_lock:
+            lines = self._read_lines_locked()
+            existing = {room["url"] for room in self._parse_rooms_from_lines(lines)}
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] = lines[-1] + "\n"
+            for quality, url, anchor in parsed_entries:
+                if url in existing:
+                    skipped.append(url)
+                    continue
+                existing.add(url)
+                lines.append(f"{quality},{url},主播: {anchor}\n")
+                added.append({"quality": quality, "url": url, "anchor": anchor})
+            if added:
+                atomic_write_lines(self.url_config_path, lines, self.encoding)
+
+        if added:
+            self._notify_resumed([item["url"] for item in added])
+
+        return {
+            "added_count": len(added),
+            "skipped_count": len(skipped),
+            "error_count": len(errors),
+            "added": added,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    def batch_toggle_rooms(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """批量暂停或恢复指定直播间。"""
+        urls = payload.get("urls", [])
+        action = (payload.get("action") or "").strip().lower()
+        if not urls or not isinstance(urls, list):
+            raise ValueError("urls参数必须是非空数组")
+        if action not in ("pause", "resume"):
+            raise ValueError("action 参数必须是 pause 或 resume")
+
+        normalized_urls = {normalize_url(u) for u in urls if isinstance(u, str) and u.strip()}
+        if not normalized_urls:
+            raise ValueError("urls参数必须包含有效的直播间地址")
+
+        updated_urls: List[str] = []
+        with self.url_file_lock:
+            lines = self._read_lines_locked()
+            rooms = self._parse_rooms_from_lines(lines)
+            for room in rooms:
+                if room["url"] not in normalized_urls:
+                    continue
+                line_index = room["line"] - 1
+                line = lines[line_index]
+                if action == "pause" and not room["commented"]:
+                    lines[line_index] = "#" + line
+                    updated_urls.append(room["url"])
+                elif action == "resume" and room["commented"]:
+                    lines[line_index] = line.lstrip("#")
+                    updated_urls.append(room["url"])
+            if updated_urls:
+                atomic_write_lines(self.url_config_path, lines, self.encoding)
+
+        if updated_urls:
+            if action == "pause":
+                self._notify_stopped(updated_urls)
+            else:
+                self._notify_resumed(updated_urls)
+
+        return {
+            "action": action,
+            "updated_count": len(updated_urls),
+            "urls": updated_urls,
+        }
+
+    def delete_recordings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """安全删除单个或多个录制文件（严格限制在 download_dir 且仅限白名单媒体文件）。"""
+        paths: List[str] = []
+        if isinstance(payload.get("path"), str) and payload["path"].strip():
+            paths.append(payload["path"].strip())
+        if isinstance(payload.get("paths"), list):
+            for p in payload["paths"]:
+                if isinstance(p, str) and p.strip():
+                    paths.append(p.strip())
+
+        if not paths:
+            raise ValueError("请指定要删除的录制文件路径")
+
+        base_dir = Path(self.download_dir).resolve() if self.download_dir else None
+        deleted: List[str] = []
+        errors: List[Dict[str, str]] = []
+
+        for rel_path in dict.fromkeys(paths):
+            try:
+                target = self.resolve_video_path(rel_path)
+            except PermissionError:
+                errors.append({"path": rel_path, "error": "拒绝访问该路径"})
+                continue
+            except FileNotFoundError:
+                errors.append({"path": rel_path, "error": "文件不存在"})
+                continue
+
+            try:
+                target.unlink()
+                deleted.append(rel_path)
+                # 清理空父目录，但绝不删除 download_dir 根目录
+                if base_dir is not None:
+                    parent = target.parent
+                    while parent != base_dir and parent.is_relative_to(base_dir):
+                        try:
+                            parent.rmdir()
+                        except OSError:
+                            break
+                        parent = parent.parent
+            except OSError as exc:
+                errors.append({"path": rel_path, "error": str(exc)})
+
+        if not deleted and errors:
+            raise ValueError(errors[0]["error"])
+
+        return {
+            "deleted_count": len(deleted),
+            "deleted": deleted,
+            "errors": errors,
+        }
+
+    def get_disk_usage(self) -> Dict[str, Any]:
+        """返回下载目录所在磁盘的总容量、已用、可用与使用率。"""
+        target = self.download_dir
+        if not target or not os.path.exists(target):
+            return {}
+        try:
+            usage = shutil.disk_usage(target)
+        except OSError:
+            return {}
+        gb = 1024 ** 3
+        total_gb = round(usage.total / gb, 2)
+        used_gb = round(usage.used / gb, 2)
+        free_gb = round(usage.free / gb, 2)
+        used_percent = round((usage.used / usage.total) * 100, 1) if usage.total > 0 else 0.0
+        return {
+            "total_gb": total_gb,
+            "used_gb": used_gb,
+            "free_gb": free_gb,
+            "used_percent": used_percent,
+        }
+
+    def list_cookie_platforms(self) -> List[Dict[str, Any]]:
+        """返回支持网页热更新的平台列表及是否已配置（绝不返回明文 Cookie）。"""
+        parser = configparser.RawConfigParser()
+        parser.optionxform = str
+        with self.config_file_lock:
+            parser.read(self.config_path, encoding=self.encoding)
+        cookie_section: Dict[str, str] = {}
+        if parser.has_section("Cookie"):
+            cookie_section = {k.lower(): v for k, v in parser.items("Cookie")}
+        result: List[Dict[str, Any]] = []
+        for platform, option_name in COOKIE_PLATFORM_KEYS.items():
+            val = (cookie_section.get(option_name.lower()) or "").strip()
+            result.append({
+                "platform": platform,
+                "configured": bool(val),
+            })
+        return result
+
+    def update_platform_cookie(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """热更新指定平台的 Cookie 至 config.ini（保留原注释与其他段，且不回显明文）。"""
+        platform = (payload.get("platform") or "").strip()
+        cookie_value = str(payload.get("cookie") or "").replace("\r", "").replace("\n", "").strip()
+
+        if platform not in COOKIE_PLATFORM_KEYS:
+            raise ValueError("不支持的平台名称")
+
+        option_name = COOKIE_PLATFORM_KEYS[platform]
+        option_lower = option_name.lower()
+
+        with self.config_file_lock:
+            try:
+                with open(self.config_path, "r", encoding=self.encoding, errors="ignore") as f:
+                    lines = f.readlines()
+            except FileNotFoundError:
+                lines = []
+
+            in_cookie_section = False
+            cookie_section_end = -1
+            replaced = False
+
+            for idx, raw_line in enumerate(lines):
+                stripped = raw_line.strip()
+                if stripped.startswith("[") and stripped.endswith("]"):
+                    if in_cookie_section:
+                        cookie_section_end = idx
+                        break
+                    if stripped[1:-1].strip() == "Cookie":
+                        in_cookie_section = True
+                    continue
+                if in_cookie_section and not stripped.startswith(("#", ";")) and "=" in raw_line:
+                    key_part = raw_line.split("=", 1)[0].strip()
+                    if key_part.lower() == option_lower:
+                        lines[idx] = f"{key_part} = {cookie_value}\n" if cookie_value else f"{key_part} =\n"
+                        replaced = True
+                        break
+
+            if not replaced:
+                new_line = f"{option_name} = {cookie_value}\n" if cookie_value else f"{option_name} =\n"
+                if in_cookie_section:
+                    insert_at = cookie_section_end if cookie_section_end != -1 else len(lines)
+                    if insert_at > 0 and not lines[insert_at - 1].endswith("\n"):
+                        lines[insert_at - 1] += "\n"
+                    lines.insert(insert_at, new_line)
+                else:
+                    if lines and not lines[-1].endswith("\n"):
+                        lines[-1] += "\n"
+                    if lines and lines[-1].strip():
+                        lines.append("\n")
+                    lines.append("[Cookie]\n")
+                    lines.append(new_line)
+
+            atomic_write_lines(self.config_path, lines, self.encoding)
+
+        # 立即同步到 CookieHealthMonitor 触发状态刷新/复检
+        if self.cookie_monitor is not None:
+            parser = configparser.RawConfigParser()
+            parser.optionxform = str
+            with self.config_file_lock:
+                parser.read(self.config_path, encoding=self.encoding)
+            cookie_section = {k.lower(): v for k, v in parser.items("Cookie")} if parser.has_section("Cookie") else {}
+            sync_payload = {
+                p: (cookie_section.get(opt.lower()) or "").strip()
+                for p, opt in COOKIE_PLATFORM_KEYS.items()
+            }
+            self.cookie_monitor.sync_cookies(sync_payload)
+
+        return {
+            "ok": True,
+            "platform": platform,
+            "configured": bool(cookie_value),
+        }
+
+    def read_logs(
+        self,
+        *,
+        log_key: str = "streamget",
+        level: str = "ALL",
+        keyword: str = "",
+        limit: int = 200,
+    ) -> Dict[str, Any]:
+        """读取并脱敏最近日志行，支持按文件、级别与关键词过滤。"""
+        selected_key = log_key if log_key in LOG_FILE_MAP else "streamget"
+        clamped_limit = max(20, min(1000, int(limit or 200)))
+        level_upper = (level or "ALL").strip().upper()
+        kw_lower = (keyword or "").strip().lower()
+
+        if not self.log_dir:
+            return {
+                "file": selected_key,
+                "available_files": list(LOG_FILE_MAP.keys()),
+                "total_matched": 0,
+                "lines": [],
+                "updated_at": datetime.datetime.now().isoformat(),
+            }
+
+        log_path = Path(self.log_dir) / LOG_FILE_MAP[selected_key]
+        if not log_path.is_file():
+            return {
+                "file": selected_key,
+                "available_files": list(LOG_FILE_MAP.keys()),
+                "total_matched": 0,
+                "lines": [],
+                "updated_at": datetime.datetime.now().isoformat(),
+            }
+
+        try:
+            # 最多读取尾部 512KB，避免大文件阻塞内存
+            file_size = log_path.stat().st_size
+            read_bytes = min(file_size, 512 * 1024)
+            with open(log_path, "rb") as f:
+                if file_size > read_bytes:
+                    f.seek(file_size - read_bytes)
+                    f.readline()  # 丢弃可能截断的首行
+                raw_text = f.read().decode("utf-8", errors="replace")
+        except OSError as exc:
+            if self.logger:
+                self.logger.warning(f"读取日志文件失败 {log_path}: {exc}")
+            raw_text = ""
+
+        matched: List[str] = []
+        for raw_line in raw_text.splitlines():
+            line = sanitize_log_line(raw_line)
+            if not line:
+                continue
+            if level_upper != "ALL":
+                if f"| {level_upper}" not in line.upper():
+                    continue
+            if kw_lower and kw_lower not in line.lower():
+                continue
+            matched.append(line)
+
+        return {
+            "file": selected_key,
+            "available_files": list(LOG_FILE_MAP.keys()),
+            "total_matched": len(matched),
+            "lines": matched[-clamped_limit:],
+            "updated_at": datetime.datetime.now().isoformat(),
         }
 
     def resolve_video_path(self, video_path: str) -> Path:
@@ -580,10 +959,26 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
             return self._json_response({"live": self.state.list_live_rooms()})
         if parsed.path == "/api/cookies/health":
             health = self.state.cookie_monitor.snapshot() if self.state.cookie_monitor is not None else {}
-            return self._json_response({"cookies": health})
+            return self._json_response({
+                "cookies": health,
+                "platforms": self.state.list_cookie_platforms(),
+            })
+        if parsed.path == "/api/logs":
+            log_key = (query_params.get("file", ["streamget"])[0] or "streamget").strip().lower()
+            level = (query_params.get("level", ["ALL"])[0] or "ALL").strip().upper()
+            keyword = query_params.get("q", [""])[0] or ""
+            try:
+                limit = int(query_params.get("lines", ["200"])[0] or "200")
+            except ValueError:
+                limit = 200
+            return self._json_response(
+                self.state.read_logs(log_key=log_key, level=level, keyword=keyword, limit=limit)
+            )
         if parsed.path == "/api/status":
             disk_guard = self.state.disk_guard
             cookie_monitor = self.state.cookie_monitor
+            disk_usage = self.state.get_disk_usage()
+            free_gb = disk_guard.last_free_gb if (disk_guard is not None and disk_guard.last_free_gb is not None) else disk_usage.get("free_gb")
             return self._json_response({
                 "monitoring": self.state.monitoring_getter(),
                 "nas_enabled": self.state.nas_archive is not None,
@@ -591,7 +986,10 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 "nas_settings_available": self.state.nas_settings is not None,
                 "auth_enabled": bool(self.state.auth and self.state.auth.enabled),
                 "disk_paused": bool(disk_guard and disk_guard.is_paused),
-                "disk_free_gb": disk_guard.last_free_gb if disk_guard is not None else None,
+                "disk_free_gb": free_gb,
+                "disk_total_gb": disk_usage.get("total_gb"),
+                "disk_used_gb": disk_usage.get("used_gb"),
+                "disk_used_percent": disk_usage.get("used_percent"),
                 "cookie_alerts": cookie_monitor.alert_count() if cookie_monitor is not None else 0,
                 "timestamp": datetime.datetime.now().isoformat(),
             })
@@ -691,6 +1089,27 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 return self._json_response({"error": str(exc)}, status=400)
             return self._json_response({"result": result})
 
+        if parsed.path == "/api/rooms/batch/import":
+            try:
+                result = self.state.batch_import_rooms(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response({"result": result})
+
+        if parsed.path == "/api/rooms/batch/toggle":
+            try:
+                result = self.state.batch_toggle_rooms(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response({"result": result})
+
+        if parsed.path == "/api/cookies/update":
+            try:
+                result = self.state.update_platform_cookie(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response(result)
+
         return self._json_response({"error": "未知接口"}, status=404)
 
     def do_DELETE(self):
@@ -715,6 +1134,13 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/rooms/batch":
             try:
                 result = self.state.batch_delete_rooms(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response({"result": result})
+
+        if parsed.path == "/api/recordings":
+            try:
+                result = self.state.delete_recordings(payload)
             except ValueError as exc:
                 return self._json_response({"error": str(exc)}, status=400)
             return self._json_response({"result": result})

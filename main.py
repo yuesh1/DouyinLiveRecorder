@@ -2513,6 +2513,7 @@ while True:
                 disk_guard=disk_guard,
                 cookie_monitor=cookie_monitor,
                 auth=dashboard_auth,
+                log_dir=f'{script_path}/logs',
                 on_urls_stopped=on_dashboard_urls_stopped,
                 on_urls_resumed=on_dashboard_urls_resumed,
             )

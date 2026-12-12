@@ -331,6 +331,94 @@
             color: var(--muted);
             min-height: 1.2em;
         }
+        .disk-meter {
+            display: none;
+            align-items: center;
+            gap: 8px;
+            font-size: 0.8rem;
+            color: var(--muted);
+            margin-top: 4px;
+        }
+        .disk-meter.show {
+            display: flex;
+        }
+        .disk-bar {
+            width: 120px;
+            height: 7px;
+            border-radius: 999px;
+            background: rgba(148, 163, 184, 0.25);
+            overflow: hidden;
+        }
+        .disk-bar-fill {
+            height: 100%;
+            width: 0%;
+            background: var(--success);
+            transition: width 0.3s ease;
+        }
+        .disk-bar-fill.warn { background: #f59e0b; }
+        .disk-bar-fill.danger { background: var(--error); }
+        .filter-input {
+            width: auto;
+            min-width: 180px;
+            padding: 6px 10px;
+            font-size: 0.85rem;
+        }
+        .filter-select {
+            width: auto;
+            padding: 6px 10px;
+            font-size: 0.85rem;
+        }
+        .section-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 12px;
+            flex-wrap: wrap;
+        }
+        .section-header h2 {
+            margin: 0;
+        }
+        .pill-live {
+            background: rgba(251, 113, 133, 0.2);
+            color: #fb7185;
+        }
+        .pagination {
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+            gap: 10px;
+            margin-top: 12px;
+            font-size: 0.85rem;
+            color: var(--muted);
+        }
+        .pagination button {
+            width: auto;
+            padding: 5px 12px;
+            font-size: 0.85rem;
+        }
+        .pagination button:disabled {
+            opacity: 0.45;
+            cursor: not-allowed;
+        }
+        .log-viewer {
+            background: #020617;
+            border: 1px solid rgba(148, 163, 184, 0.2);
+            border-radius: 10px;
+            padding: 14px;
+            max-height: 65vh;
+            overflow: auto;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.82rem;
+            line-height: 1.5;
+            white-space: pre-wrap;
+            word-break: break-all;
+            margin: 0;
+        }
+        .log-line-error { color: #fb7185; }
+        .log-line-warn { color: #fbbf24; }
+        .log-line-info { color: #38bdf8; }
+        .log-line-debug { color: #94a3b8; }
         .file-size {
             color: var(--muted);
             font-size: 0.85rem;
@@ -340,9 +428,15 @@
 <body>
 <header>
     <div>
-        DouyinLiveRecorder 控制台
-        <span id="runtime-status">加载中...</span>
-        <span id="disk-warning-badge" class="pill" style="display:none;background:rgba(248,113,113,0.2);color:var(--danger);margin-left:8px;">磁盘空间不足，已暂停新录</span>
+        <div>
+            DouyinLiveRecorder 控制台
+            <span id="runtime-status">加载中...</span>
+            <span id="disk-warning-badge" class="pill" style="display:none;background:rgba(248,113,113,0.2);color:var(--danger);margin-left:8px;">磁盘空间不足，已暂停新录</span>
+        </div>
+        <div id="disk-meter" class="disk-meter">
+            <div class="disk-bar"><div id="disk-bar-fill" class="disk-bar-fill"></div></div>
+            <span id="disk-meter-text"></span>
+        </div>
     </div>
     <div style="display:flex;gap:8px;align-items:center;">
         <button id="refresh-button" style="width:auto;padding:8px 16px;">立即刷新</button>
@@ -354,6 +448,7 @@
     <div class="tabs">
         <button class="tab active" data-tab="monitor">实时监控</button>
         <button class="tab" data-tab="recordings">录制历史</button>
+        <button class="tab" data-tab="logs">运行日志</button>
     </div>
 
     <!-- 实时监控标签页 -->
@@ -366,11 +461,23 @@
     </section>
     <div class="grid">
         <section>
-            <h2>监控列表</h2>
+            <div class="section-header">
+                <h2>监控列表</h2>
+                <button id="open-import-btn" class="btn-small" style="background:#0284c7;color:white;margin-right:0;">＋ 批量导入</button>
+            </div>
             <div class="toolbar">
-                <button id="batch-delete-btn" class="btn-small btn-delete" style="display:none;">批量删除</button>
-                <button id="select-all-btn" class="btn-small" style="display:none;">全选</button>
+                <input id="room-search" type="search" class="filter-input" placeholder="搜索主播或链接...">
+                <select id="room-status-filter" class="filter-select">
+                    <option value="all">全部状态</option>
+                    <option value="recording">正在录制</option>
+                    <option value="active">监控中</option>
+                    <option value="paused">已暂停</option>
+                </select>
                 <button id="toggle-select-btn" class="btn-small">批量操作</button>
+                <button id="select-all-btn" class="btn-small" style="display:none;">全选</button>
+                <button id="batch-pause-btn" class="btn-small btn-toggle" style="display:none;">批量暂停</button>
+                <button id="batch-resume-btn" class="btn-small btn-play" style="display:none;">批量恢复</button>
+                <button id="batch-delete-btn" class="btn-small btn-delete" style="display:none;">批量删除</button>
                 <span id="selected-count" style="color:var(--muted);font-size:0.9rem;"></span>
             </div>
             <div id="rooms-container">
@@ -405,7 +512,11 @@
         </section>
     </div>
     <section id="cookie-health-section" hidden>
-        <h2>Cookie 健康状态</h2>
+        <div class="section-header">
+            <h2>Cookie 健康状态与热更新</h2>
+            <button id="open-cookie-btn" class="btn-small" style="background:#8b5cf6;color:white;margin-right:0;">更新 / 添加 Cookie</button>
+        </div>
+        <div id="cookie-section-alert" role="status"></div>
         <div id="cookie-health-container" class="table-scroll"></div>
     </section>
     <section id="nas-settings-section" hidden>
@@ -455,16 +566,118 @@
     <div id="tab-recordings" class="tab-content">
         <section>
             <h2>录制历史</h2>
+            <div id="recordings-alert" role="status"></div>
             <div class="toolbar">
+                <input id="rec-search" type="search" class="filter-input" placeholder="搜索主播 / 平台 / 文件名...">
+                <select id="rec-ext-filter" class="filter-select">
+                    <option value="all">全部格式</option>
+                    <option value="mp4">MP4</option>
+                    <option value="ts">TS</option>
+                    <option value="flv">FLV</option>
+                    <option value="mkv">MKV</option>
+                    <option value="audio">音频 (M4A/MP3)</option>
+                </select>
+                <select id="rec-page-size" class="filter-select">
+                    <option value="20">每页 20 条</option>
+                    <option value="50">每页 50 条</option>
+                    <option value="100">每页 100 条</option>
+                </select>
                 <span id="recordings-count" style="color:var(--muted);font-size:0.9rem;"></span>
                 <span id="nas-summary" class="muted" role="status"></span>
             </div>
             <div id="recordings-container" class="table-scroll">
                 <p>正在加载...</p>
             </div>
+            <div id="recordings-pagination" class="pagination" style="display:none;"></div>
+        </section>
+    </div>
+
+    <!-- 运行日志标签页 -->
+    <div id="tab-logs" class="tab-content">
+        <section>
+            <div class="section-header">
+                <h2>运行日志</h2>
+                <span id="logs-meta" class="muted"></span>
+            </div>
+            <div class="toolbar">
+                <select id="log-file-select" class="filter-select">
+                    <option value="streamget">运行与错误日志 (streamget.log)</option>
+                    <option value="playurl">开播与流地址日志 (PlayURL.log)</option>
+                </select>
+                <select id="log-level-select" class="filter-select">
+                    <option value="ALL">全部级别</option>
+                    <option value="ERROR">仅 ERROR</option>
+                    <option value="WARNING">仅 WARNING</option>
+                    <option value="INFO">仅 INFO</option>
+                    <option value="DEBUG">仅 DEBUG</option>
+                </select>
+                <input id="log-keyword" type="search" class="filter-input" placeholder="关键词筛选...">
+                <select id="log-lines-select" class="filter-select">
+                    <option value="100">最近 100 行</option>
+                    <option value="200" selected>最近 200 行</option>
+                    <option value="500">最近 500 行</option>
+                </select>
+                <button id="refresh-logs-btn" class="btn-small">刷新日志</button>
+                <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+                    <input id="log-autofollow" type="checkbox" class="checkbox" checked> 自动跟随(5s)
+                </label>
+            </div>
+            <pre id="logs-output" class="log-viewer">正在加载日志...</pre>
         </section>
     </div>
 </main>
+
+<!-- 批量导入模态框 -->
+<div id="import-modal" class="modal">
+    <div class="modal-content">
+        <div class="modal-header">批量导入直播间</div>
+        <div id="import-alert"></div>
+        <form id="import-form">
+            <div>
+                <label for="import-quality">默认录制画质</label>
+                <select id="import-quality">
+                    <option value="原画">原画</option>
+                    <option value="蓝光">蓝光</option>
+                    <option value="超清">超清</option>
+                    <option value="高清">高清</option>
+                    <option value="标清">标清</option>
+                    <option value="流畅">流畅</option>
+                </select>
+            </div>
+            <div>
+                <label for="import-text">直播间列表（每行一条，支持纯链接或「画质,链接,主播: 名称」）</label>
+                <textarea id="import-text" rows="8" placeholder="https://live.douyin.com/123456&#10;原画,https://live.bilibili.com/320,主播: 示例主播" required></textarea>
+            </div>
+            <div class="modal-footer">
+                <button type="button" id="cancel-import-btn" style="background:var(--muted);width:auto;padding:8px 16px;">取消</button>
+                <button type="submit" id="submit-import-btn" style="width:auto;padding:8px 18px;">开始导入</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- Cookie 热更新模态框 -->
+<div id="cookie-modal" class="modal">
+    <div class="modal-content">
+        <div class="modal-header">更新平台 Cookie</div>
+        <p class="muted" style="margin-top:-8px;">仅写入配置文件并立即触发健康复检，页面不会回显明文 Cookie。留空提交可清除该平台 Cookie。</p>
+        <div id="cookie-modal-alert"></div>
+        <form id="cookie-form">
+            <div>
+                <label for="cookie-platform">选择平台</label>
+                <select id="cookie-platform" required></select>
+            </div>
+            <div>
+                <label for="cookie-value">Cookie 内容</label>
+                <textarea id="cookie-value" rows="5" placeholder="粘贴浏览器复制的完整 Cookie 字符串"></textarea>
+            </div>
+            <div class="modal-footer">
+                <button type="button" id="cancel-cookie-btn" style="background:var(--muted);width:auto;padding:8px 16px;">取消</button>
+                <button type="submit" id="submit-cookie-btn" style="width:auto;padding:8px 18px;">保存并生效</button>
+            </div>
+        </form>
+    </div>
+</div>
 
 <!-- 编辑模态框 -->
 <div id="edit-modal" class="modal">
@@ -791,13 +1004,77 @@
         ['unknown', { label: '待检测', bg: 'rgba(148,163,184,0.16)', color: 'var(--muted)' }]
     ]);
 
-    function renderCookieHealth(cookiesMap) {
-        const entries = Object.values(cookiesMap || {});
-        if (!entries.length) {
-            cookieHealthSection.hidden = true;
+    const diskMeter = document.getElementById('disk-meter');
+    const diskBarFill = document.getElementById('disk-bar-fill');
+    const diskMeterText = document.getElementById('disk-meter-text');
+    const importModal = document.getElementById('import-modal');
+    const importAlert = document.getElementById('import-alert');
+    const cookieModal = document.getElementById('cookie-modal');
+    const cookieModalAlert = document.getElementById('cookie-modal-alert');
+    const cookieSectionAlert = document.getElementById('cookie-section-alert');
+    const cookiePlatformSelect = document.getElementById('cookie-platform');
+    const recordingsAlert = document.getElementById('recordings-alert');
+    const recordingsPagination = document.getElementById('recordings-pagination');
+    const logsOutput = document.getElementById('logs-output');
+    const logsMeta = document.getElementById('logs-meta');
+
+    let cachedRooms = [];
+    let cachedLiveByUrl = new Map();
+    let cachedCookiePlatforms = [];
+    let cachedRecordings = [];
+    let cachedArchiveStatus = null;
+    let recordingsPage = 1;
+    let logsRequestId = 0;
+
+    function renderDiskMeter(status) {
+        if (typeof status.disk_total_gb !== 'number' || status.disk_total_gb <= 0) {
+            diskMeter.classList.remove('show');
             return;
         }
+        const usedPct = Math.min(100, Math.max(0, Number(status.disk_used_percent) || 0));
+        diskBarFill.style.width = `${usedPct}%`;
+        diskBarFill.classList.remove('warn', 'danger');
+        if (status.disk_paused || usedPct >= 92) {
+            diskBarFill.classList.add('danger');
+        } else if (usedPct >= 80) {
+            diskBarFill.classList.add('warn');
+        }
+        diskMeterText.textContent = `磁盘 ${status.disk_used_gb} / ${status.disk_total_gb} GB (${usedPct}%) · 可用 ${status.disk_free_gb} GB`;
+        diskMeter.classList.add('show');
+    }
+
+    function openCookieModal(defaultPlatform = '') {
+        const list = cachedCookiePlatforms.length
+            ? cachedCookiePlatforms
+            : [
+                { platform: '抖音直播', configured: false },
+                { platform: 'B站直播', configured: false },
+                { platform: '快手直播', configured: false },
+                { platform: '小红书直播', configured: false },
+                { platform: '虎牙直播', configured: false },
+                { platform: '斗鱼直播', configured: false }
+            ];
+        cookiePlatformSelect.innerHTML = list.map(item =>
+            `<option value="${escapeHTML(item.platform)}">${escapeHTML(item.platform)}${item.configured ? ' (已配置)' : ''}</option>`
+        ).join('');
+        if (defaultPlatform) {
+            cookiePlatformSelect.value = defaultPlatform;
+        }
+        document.getElementById('cookie-value').value = '';
+        cookieModalAlert.innerHTML = '';
+        cookieModal.classList.add('show');
+    }
+
+    function renderCookieHealth(cookiesMap, platformsList) {
+        if (Array.isArray(platformsList)) {
+            cachedCookiePlatforms = platformsList;
+        }
+        const entries = Object.values(cookiesMap || {});
         cookieHealthSection.hidden = false;
+        if (!entries.length) {
+            cookieHealthContainer.innerHTML = '<p class="muted">当前尚未配置受监控的平台 Cookie，可点击右上角「更新 / 添加 Cookie」在线配置。</p>';
+            return;
+        }
         const rows = entries.map(item => {
             const style = COOKIE_HEALTH_STYLES.get(item.state) || COOKIE_HEALTH_STYLES.get('unknown');
             return `
@@ -806,6 +1083,7 @@
                 <td><span class="pill" style="background:${style.bg};color:${style.color};">${style.label}</span></td>
                 <td>${escapeHTML(item.reason || '—')}</td>
                 <td class="muted">${escapeHTML(item.checked_at || '—')}</td>
+                <td><button type="button" class="btn-edit btn-cookie-edit" data-platform="${escapeHTML(item.platform)}">更新</button></td>
             </tr>
         `;
         }).join('');
@@ -817,24 +1095,68 @@
                         <th>状态</th>
                         <th>说明</th>
                         <th>最近检测</th>
+                        <th>操作</th>
                     </tr>
                 </thead>
                 <tbody>${rows}</tbody>
             </table>
         `;
+        cookieHealthContainer.querySelectorAll('.btn-cookie-edit').forEach(btn => {
+            btn.addEventListener('click', () => openCookieModal(btn.dataset.platform));
+        });
     }
 
     function renderRooms(rooms) {
-        if (!rooms.length) {
+        cachedRooms = Array.isArray(rooms) ? rooms : [];
+        if (!cachedRooms.length) {
+            selectedRooms.clear();
             roomsContainer.innerHTML = '<p>尚未配置直播间。</p>';
+            document.getElementById('selected-count').textContent = '';
             return;
         }
-        const rows = rooms.map(room => `
+
+        // 清理已不存在的旧勾选，但保留仍在列表中的勾选（避免每 10 秒刷新丢失）
+        const validUrls = new Set(cachedRooms.map(r => r.url));
+        for (const u of Array.from(selectedRooms)) {
+            if (!validUrls.has(u)) selectedRooms.delete(u);
+        }
+
+        const keyword = (document.getElementById('room-search')?.value || '').trim().toLowerCase();
+        const statusFilter = document.getElementById('room-status-filter')?.value || 'all';
+        const filtered = cachedRooms.filter(room => {
+            const isRecording = cachedLiveByUrl.has(room.url);
+            if (statusFilter === 'recording' && !isRecording) return false;
+            if (statusFilter === 'active' && room.commented) return false;
+            if (statusFilter === 'paused' && !room.commented) return false;
+            if (keyword) {
+                const hay = `${room.anchor || ''} ${room.url || ''} ${room.quality || ''}`.toLowerCase();
+                if (!hay.includes(keyword)) return false;
+            }
+            return true;
+        });
+
+        if (!filtered.length) {
+            roomsContainer.innerHTML = '<p class="muted">没有符合当前筛选条件的直播间。</p>';
+            updateSelectedCountText();
+            return;
+        }
+
+        const rows = filtered.map(room => {
+            const liveInfo = cachedLiveByUrl.get(room.url);
+            let statusHtml = room.commented
+                ? '<span class="pill">已暂停</span>'
+                : '<span class="pill" style="background:rgba(74,222,128,0.15);color:var(--success);">监控中</span>';
+            if (liveInfo) {
+                const rate = liveInfo.bitrate ? ` · ${escapeHTML(liveInfo.bitrate)}` : '';
+                statusHtml = `<span class="pill pill-live">● 录制中${rate}</span>`;
+            }
+            const checkedAttr = selectedRooms.has(room.url) ? 'checked' : '';
+            return `
             <tr>
-                ${batchMode ? `<td><input type="checkbox" class="checkbox room-checkbox" data-url="${escapeHTML(room.url)}"></td>` : ''}
+                ${batchMode ? `<td><input type="checkbox" class="checkbox room-checkbox" data-url="${escapeHTML(room.url)}" ${checkedAttr}></td>` : ''}
                 <td>${escapeHTML(room.anchor || '未命名')}</td>
                 <td>${escapeHTML(room.quality)}</td>
-                <td>${room.commented ? '<span class="pill">已暂停</span>' : '<span class="pill" style="background:rgba(74,222,128,0.15);color:var(--success);">监控中</span>'}</td>
+                <td>${statusHtml}</td>
                 <td>${externalLink(room.url, '打开')}</td>
                 <td>
                     <div class="action-buttons">
@@ -846,7 +1168,8 @@
                     </div>
                 </td>
             </tr>
-        `).join('');
+        `;
+        }).join('');
         roomsContainer.innerHTML = `
             <table>
                 <thead>
@@ -863,11 +1186,11 @@
             </table>
         `;
 
-        // 添加事件监听
         roomsContainer.querySelectorAll('.btn-delete').forEach(btn => btn.addEventListener('click', handleDelete));
         roomsContainer.querySelectorAll('.btn-toggle').forEach(btn => btn.addEventListener('click', handleToggle));
         roomsContainer.querySelectorAll('.btn-edit').forEach(btn => btn.addEventListener('click', handleEdit));
-        roomsContainer.querySelectorAll('.room-checkbox').forEach(cb => cb.addEventListener('change', updateSelectedCount));
+        roomsContainer.querySelectorAll('.room-checkbox').forEach(cb => cb.addEventListener('change', handleRoomCheckboxChange));
+        updateSelectedCountText();
     }
 
     function renderConfig(config) {
@@ -906,10 +1229,12 @@
     }
 
     function renderRecordings(recordings, archive) {
-        const items = (archive && archive.items) || [];
+        cachedRecordings = Array.isArray(recordings) ? recordings : [];
+        cachedArchiveStatus = archive || null;
+        const items = (cachedArchiveStatus && cachedArchiveStatus.items) || [];
         const archiveByPath = new Map(items.map(item => [item.path, item]));
-        const readyPaths = new Set(recordings.map(rec => rec.path));
-        const history = recordings.map(rec => ({ ...rec, playable: true, archive: archiveByPath.get(rec.path) }));
+        const readyPaths = new Set(cachedRecordings.map(rec => rec.path));
+        const history = cachedRecordings.map(rec => ({ ...rec, playable: true, archive: archiveByPath.get(rec.path) }));
         for (const item of items) {
             if (readyPaths.has(item.path)) continue;
             history.push({
@@ -918,20 +1243,48 @@
             });
         }
 
-        document.getElementById('recordings-count').textContent = recordings.length
-            ? `共 ${recordings.length} 个录制文件`
+        const keyword = (document.getElementById('rec-search')?.value || '').trim().toLowerCase();
+        const extFilter = (document.getElementById('rec-ext-filter')?.value || 'all').toLowerCase();
+        const pageSize = Math.max(10, Number(document.getElementById('rec-page-size')?.value || 20));
+
+        const filtered = history.filter(rec => {
+            const ext = (rec.extension || (rec.filename && rec.filename.includes('.') ? rec.filename.split('.').pop() : '') || '').toLowerCase();
+            if (extFilter === 'audio' && !['m4a', 'mp3'].includes(ext)) return false;
+            if (extFilter !== 'all' && extFilter !== 'audio' && ext !== extFilter) return false;
+            if (keyword) {
+                const hay = `${rec.anchor || ''} ${rec.platform || ''} ${rec.filename || ''}`.toLowerCase();
+                if (!hay.includes(keyword)) return false;
+            }
+            return true;
+        });
+
+        document.getElementById('recordings-count').textContent = cachedRecordings.length
+            ? (filtered.length !== history.length
+                ? `筛选出 ${filtered.length} / 共 ${history.length} 条记录`
+                : `共 ${cachedRecordings.length} 个录制文件`)
             : '';
-        if (!history.length) {
-            recordingsContainer.innerHTML = '<p>暂无录制历史。</p>';
+
+        if (!filtered.length) {
+            recordingsContainer.innerHTML = history.length
+                ? '<p class="muted">没有符合筛选条件的录制文件。</p>'
+                : '<p>暂无录制历史。</p>';
+            recordingsPagination.style.display = 'none';
             return;
         }
 
-        const rows = history.map(rec => {
+        const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+        if (recordingsPage > totalPages) recordingsPage = totalPages;
+        if (recordingsPage < 1) recordingsPage = 1;
+        const startIdx = (recordingsPage - 1) * pageSize;
+        const pageItems = filtered.slice(startIdx, startIdx + pageSize);
+
+        const rows = pageItems.map(rec => {
             const ext = (rec.extension || (rec.filename && rec.filename.includes('.') ? rec.filename.split('.').pop() : '') || '').toLowerCase();
             const encodedPath = rec.playable ? encodeMediaPath(rec.path) : '';
             const actionsHtml = rec.playable
                 ? `<button class="btn-play" data-path="${escapeHTML(rec.path)}" data-filename="${escapeHTML(rec.filename)}" data-ext="${escapeHTML(ext)}">▶ 播放</button>` +
-                  `<a class="btn-download" href="/api/video/${escapeHTML(encodedPath)}?download=1" download="${escapeHTML(rec.filename)}">⬇ 下载</a>`
+                  `<a class="btn-download" href="/api/video/${escapeHTML(encodedPath)}?download=1" download="${escapeHTML(rec.filename)}">⬇ 下载</a>` +
+                  `<button class="btn-delete btn-rec-delete" data-path="${escapeHTML(rec.path)}" data-filename="${escapeHTML(rec.filename)}">删除</button>`
                 : '—';
             const extBadge = ext ? `<span class="ext-badge">${escapeHTML(ext)}</span>` : '';
             return `
@@ -968,6 +1321,91 @@
         recordingsContainer.querySelectorAll('.btn-play').forEach(btn => {
             btn.addEventListener('click', handlePlay);
         });
+        recordingsContainer.querySelectorAll('.btn-rec-delete').forEach(btn => {
+            btn.addEventListener('click', handleDeleteRecording);
+        });
+
+        if (totalPages > 1) {
+            recordingsPagination.style.display = 'flex';
+            recordingsPagination.innerHTML = `
+                <button type="button" id="rec-prev-page" ${recordingsPage <= 1 ? 'disabled' : ''}>上一页</button>
+                <span>第 ${recordingsPage} / ${totalPages} 页（共 ${filtered.length} 条）</span>
+                <button type="button" id="rec-next-page" ${recordingsPage >= totalPages ? 'disabled' : ''}>下一页</button>
+            `;
+            document.getElementById('rec-prev-page').addEventListener('click', () => {
+                if (recordingsPage > 1) {
+                    recordingsPage--;
+                    renderRecordings(cachedRecordings, cachedArchiveStatus);
+                }
+            });
+            document.getElementById('rec-next-page').addEventListener('click', () => {
+                if (recordingsPage < totalPages) {
+                    recordingsPage++;
+                    renderRecordings(cachedRecordings, cachedArchiveStatus);
+                }
+            });
+        } else {
+            recordingsPagination.style.display = 'none';
+        }
+    }
+
+    async function handleDeleteRecording(event) {
+        const btn = event.currentTarget;
+        const relPath = btn.dataset.path;
+        const filename = btn.dataset.filename;
+        if (!confirm(`确定要永久删除录制文件吗？\n\n${filename}\n\n此操作不可恢复！`)) {
+            return;
+        }
+        btn.disabled = true;
+        btn.textContent = '删除中...';
+        try {
+            await fetchJSON('/api/recordings', {
+                method: 'DELETE',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ path: relPath })
+            });
+            setAlert(`已删除录制文件「${filename}」✅`, 'success', recordingsAlert);
+            await loadRecordings();
+        } catch (error) {
+            setAlert(`删除失败: ${error.message}`, 'error', recordingsAlert);
+            btn.disabled = false;
+            btn.textContent = '删除';
+        }
+    }
+
+    async function loadLogs() {
+        const reqId = ++logsRequestId;
+        const fileKey = document.getElementById('log-file-select')?.value || 'streamget';
+        const level = document.getElementById('log-level-select')?.value || 'ALL';
+        const keyword = (document.getElementById('log-keyword')?.value || '').trim();
+        const lines = document.getElementById('log-lines-select')?.value || '200';
+        const qs = new URLSearchParams({ file: fileKey, level, q: keyword, lines });
+        try {
+            const data = await fetchJSON(`/api/logs?${qs.toString()}`);
+            if (reqId !== logsRequestId) return;
+            const logLines = data.lines || [];
+            logsMeta.textContent = `匹配 ${data.total_matched || 0} 行 · 更新于 ${new Date(data.updated_at).toLocaleTimeString()}`;
+            if (!logLines.length) {
+                logsOutput.innerHTML = '<span class="muted">暂无匹配的日志记录。</span>';
+                return;
+            }
+            const html = logLines.map(line => {
+                const upper = line.toUpperCase();
+                let cls = 'log-line-debug';
+                if (upper.includes('| ERROR') || upper.includes('| CRITICAL')) cls = 'log-line-error';
+                else if (upper.includes('| WARNING')) cls = 'log-line-warn';
+                else if (upper.includes('| INFO')) cls = 'log-line-info';
+                return `<div class="${cls}">${escapeHTML(line)}</div>`;
+            }).join('');
+            const autoFollow = document.getElementById('log-autofollow')?.checked;
+            logsOutput.innerHTML = html;
+            if (autoFollow) {
+                logsOutput.scrollTop = logsOutput.scrollHeight;
+            }
+        } catch (error) {
+            if (reqId !== logsRequestId) return;
+            logsOutput.textContent = `日志加载失败：${error.message}`;
+        }
     }
 
     function closeVideoPlayer() {
@@ -1034,6 +1472,8 @@
         // 加载对应标签页的数据
         if (tabName === 'recordings') {
             loadRecordings();
+        } else if (tabName === 'logs') {
+            loadLogs();
         }
     }
 
@@ -1181,9 +1621,12 @@
             statusLabel.textContent = `监控中 ${status.monitoring} 个直播${diskText}${cookieWarn} | 更新时间 ${new Date(status.timestamp).toLocaleTimeString()}`;
             diskWarningBadge.style.display = status.disk_paused ? 'inline-flex' : 'none';
             logoutButton.style.display = status.auth_enabled ? 'inline-block' : 'none';
-            renderLive(live.live || []);
+            renderDiskMeter(status);
+            const liveList = live.live || [];
+            cachedLiveByUrl = new Map(liveList.filter(i => i.live_url).map(i => [i.live_url, i]));
+            renderLive(liveList);
             renderRooms(rooms.rooms || []);
-            renderCookieHealth(cookiesHealth.cookies || {});
+            renderCookieHealth(cookiesHealth.cookies || {}, cookiesHealth.platforms || []);
             renderConfig(config.config || {});
             nasEnabled = Boolean(status.nas_enabled);
             nasSettingsSection.hidden = !status.nas_settings_available;
@@ -1267,31 +1710,78 @@
         editModal.classList.add('show');
     }
 
-    function updateSelectedCount() {
-        selectedRooms.clear();
-        document.querySelectorAll('.room-checkbox:checked').forEach(cb => {
-            selectedRooms.add(cb.dataset.url);
-        });
+    function updateSelectedCountText() {
         const count = selectedRooms.size;
         document.getElementById('selected-count').textContent = count > 0 ? `已选择 ${count} 个` : '';
+        const checkboxes = Array.from(document.querySelectorAll('.room-checkbox'));
+        const allChecked = checkboxes.length > 0 && checkboxes.every(cb => cb.checked);
+        document.getElementById('select-all-btn').textContent = allChecked ? '取消全选' : '全选';
+    }
+
+    function handleRoomCheckboxChange(event) {
+        const cb = event.target;
+        if (cb.checked) {
+            selectedRooms.add(cb.dataset.url);
+        } else {
+            selectedRooms.delete(cb.dataset.url);
+        }
+        updateSelectedCountText();
+    }
+
+    function setBatchButtonsVisible(visible) {
+        const display = visible ? 'inline-block' : 'none';
+        document.getElementById('batch-delete-btn').style.display = display;
+        document.getElementById('batch-pause-btn').style.display = display;
+        document.getElementById('batch-resume-btn').style.display = display;
+        document.getElementById('select-all-btn').style.display = display;
+        document.getElementById('toggle-select-btn').textContent = visible ? '取消批量' : '批量操作';
     }
 
     function toggleBatchMode() {
         batchMode = !batchMode;
         selectedRooms.clear();
-        document.getElementById('batch-delete-btn').style.display = batchMode ? 'inline-block' : 'none';
-        document.getElementById('select-all-btn').style.display = batchMode ? 'inline-block' : 'none';
-        document.getElementById('toggle-select-btn').textContent = batchMode ? '取消批量' : '批量操作';
+        setBatchButtonsVisible(batchMode);
         document.getElementById('selected-count').textContent = '';
-        refreshAll();
+        renderRooms(cachedRooms);
     }
 
     function selectAll() {
-        const checkboxes = document.querySelectorAll('.room-checkbox');
-        const allChecked = Array.from(checkboxes).every(cb => cb.checked);
-        checkboxes.forEach(cb => cb.checked = !allChecked);
-        document.getElementById('select-all-btn').textContent = allChecked ? '全选' : '取消全选';
-        updateSelectedCount();
+        const checkboxes = Array.from(document.querySelectorAll('.room-checkbox'));
+        const allChecked = checkboxes.length > 0 && checkboxes.every(cb => cb.checked);
+        checkboxes.forEach(cb => {
+            cb.checked = !allChecked;
+            if (cb.checked) selectedRooms.add(cb.dataset.url);
+            else selectedRooms.delete(cb.dataset.url);
+        });
+        updateSelectedCountText();
+    }
+
+    async function batchToggle(action) {
+        if (selectedRooms.size === 0) {
+            setAlert(`请先选择要${action === 'pause' ? '暂停' : '恢复'}的直播间`, 'error');
+            return;
+        }
+        const label = action === 'pause' ? '暂停' : '恢复';
+        const btn = document.getElementById(action === 'pause' ? 'batch-pause-btn' : 'batch-resume-btn');
+        btn.disabled = true;
+        btn.textContent = `${label}中...`;
+        try {
+            const data = await fetchJSON('/api/rooms/batch/toggle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ urls: Array.from(selectedRooms), action })
+            });
+            setAlert(`已批量${label} ${data.result.updated_count} 个直播间 ✅`);
+            selectedRooms.clear();
+            batchMode = false;
+            setBatchButtonsVisible(false);
+            await refreshAll();
+        } catch (error) {
+            setAlert(`批量${label}失败: ${error.message}`, 'error');
+        } finally {
+            btn.disabled = false;
+            btn.textContent = `批量${label}`;
+        }
     }
 
     async function batchDelete() {
@@ -1304,8 +1794,8 @@
             return;
         }
 
+        const btn = document.getElementById('batch-delete-btn');
         try {
-            const btn = document.getElementById('batch-delete-btn');
             btn.disabled = true;
             btn.textContent = '删除中...';
 
@@ -1318,13 +1808,11 @@
             setAlert(`已批量删除 ${selectedRooms.size} 个直播间 ✅`);
             selectedRooms.clear();
             batchMode = false;
-            document.getElementById('batch-delete-btn').style.display = 'none';
-            document.getElementById('select-all-btn').style.display = 'none';
-            document.getElementById('toggle-select-btn').textContent = '批量操作';
+            setBatchButtonsVisible(false);
             await refreshAll();
         } catch (error) {
             setAlert(`批量删除失败: ${error.message}`, 'error');
-            const btn = document.getElementById('batch-delete-btn');
+        } finally {
             btn.disabled = false;
             btn.textContent = '批量删除';
         }
@@ -1472,10 +1960,110 @@
         showLoginModal('已退出登录');
     });
 
-    document.getElementById('refresh-button').addEventListener('click', refreshAll);
+    document.getElementById('refresh-button').addEventListener('click', () => {
+        if (currentTab === 'logs') loadLogs();
+        else if (currentTab === 'recordings') loadRecordings();
+        else refreshAll();
+    });
     document.getElementById('toggle-select-btn').addEventListener('click', toggleBatchMode);
     document.getElementById('select-all-btn').addEventListener('click', selectAll);
+    document.getElementById('batch-pause-btn').addEventListener('click', () => batchToggle('pause'));
+    document.getElementById('batch-resume-btn').addEventListener('click', () => batchToggle('resume'));
     document.getElementById('batch-delete-btn').addEventListener('click', batchDelete);
+
+    document.getElementById('room-search').addEventListener('input', () => renderRooms(cachedRooms));
+    document.getElementById('room-status-filter').addEventListener('change', () => renderRooms(cachedRooms));
+
+    document.getElementById('open-import-btn').addEventListener('click', () => {
+        importAlert.innerHTML = '';
+        document.getElementById('import-text').value = '';
+        importModal.classList.add('show');
+    });
+    document.getElementById('cancel-import-btn').addEventListener('click', () => importModal.classList.remove('show'));
+    importModal.addEventListener('click', (e) => { if (e.target === importModal) importModal.classList.remove('show'); });
+    document.getElementById('import-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const text = document.getElementById('import-text').value;
+        const quality = document.getElementById('import-quality').value;
+        const btn = document.getElementById('submit-import-btn');
+        btn.disabled = true;
+        btn.textContent = '导入中...';
+        try {
+            const data = await fetchJSON('/api/rooms/batch/import', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ text, quality })
+            });
+            const r = data.result;
+            const summary = `成功导入 ${r.added_count} 个，跳过重复 ${r.skipped_count} 个${r.error_count ? `，格式无效 ${r.error_count} 个` : ''}`;
+            setAlert(summary, r.added_count > 0 ? 'success' : 'error', importAlert);
+            if (r.added_count > 0) {
+                setAlert(summary + ' 🎉');
+                await refreshAll();
+                if (!r.error_count) {
+                    setTimeout(() => importModal.classList.remove('show'), 900);
+                }
+            }
+        } catch (error) {
+            setAlert(`导入失败: ${error.message}`, 'error', importAlert);
+        } finally {
+            btn.disabled = false;
+            btn.textContent = '开始导入';
+        }
+    });
+
+    document.getElementById('open-cookie-btn').addEventListener('click', () => openCookieModal());
+    document.getElementById('cancel-cookie-btn').addEventListener('click', () => cookieModal.classList.remove('show'));
+    cookieModal.addEventListener('click', (e) => { if (e.target === cookieModal) cookieModal.classList.remove('show'); });
+    document.getElementById('cookie-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const platform = cookiePlatformSelect.value;
+        const cookie = document.getElementById('cookie-value').value.trim();
+        const btn = document.getElementById('submit-cookie-btn');
+        btn.disabled = true;
+        btn.textContent = '保存中...';
+        try {
+            await fetchJSON('/api/cookies/update', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ platform, cookie })
+            });
+            cookieModal.classList.remove('show');
+            setAlert(
+                cookie ? `已更新「${platform}」Cookie 并触发健康复检 ✅` : `已清除「${platform}」Cookie ✅`,
+                'success',
+                cookieSectionAlert
+            );
+            await refreshAll();
+        } catch (error) {
+            setAlert(`保存失败: ${error.message}`, 'error', cookieModalAlert);
+        } finally {
+            btn.disabled = false;
+            btn.textContent = '保存并生效';
+        }
+    });
+
+    document.getElementById('rec-search').addEventListener('input', () => {
+        recordingsPage = 1;
+        renderRecordings(cachedRecordings, cachedArchiveStatus);
+    });
+    document.getElementById('rec-ext-filter').addEventListener('change', () => {
+        recordingsPage = 1;
+        renderRecordings(cachedRecordings, cachedArchiveStatus);
+    });
+    document.getElementById('rec-page-size').addEventListener('change', () => {
+        recordingsPage = 1;
+        renderRecordings(cachedRecordings, cachedArchiveStatus);
+    });
+
+    document.getElementById('refresh-logs-btn').addEventListener('click', loadLogs);
+    document.getElementById('log-file-select').addEventListener('change', loadLogs);
+    document.getElementById('log-level-select').addEventListener('change', loadLogs);
+    document.getElementById('log-lines-select').addEventListener('change', loadLogs);
+    document.getElementById('log-keyword').addEventListener('input', () => {
+        clearTimeout(window._logSearchTimer);
+        window._logSearchTimer = setTimeout(loadLogs, 250);
+    });
 
     async function bootstrapDashboard() {
         try {
@@ -1501,10 +2089,16 @@
         if (authRequired) return;
         if (currentTab === 'monitor') {
             refreshAll();
-        } else if (nasEnabled) {
+        } else if (currentTab === 'recordings' && nasEnabled) {
             loadRecordings();
         }
     }, 10000);
+    setInterval(() => {
+        if (authRequired) return;
+        if (currentTab === 'logs' && document.getElementById('log-autofollow')?.checked) {
+            loadLogs();
+        }
+    }, 5000);
 </script>
 </body>
 </html>
