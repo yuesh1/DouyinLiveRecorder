@@ -26,6 +26,11 @@ RUN if [ "$INSTALL_PLAYWRIGHT" = "true" ]; then \
          playwright install --with-deps chromium) && \
         apt-get clean && rm -rf /var/lib/apt/lists/*; \
     fi
+# 兼容非 root 容器用户（如 fnOS UID 1000）：将 Playwright 浏览器迁移至全局可读目录
+RUN if [ -d /root/.cache/ms-playwright ]; then \
+        mv /root/.cache/ms-playwright /ms-playwright && chmod -R a+rX /ms-playwright; \
+    fi
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 COPY . /app
 
