@@ -151,8 +151,12 @@
                     <input id="bs-max-threads" type="number" min="1" max="20" step="1" required>
                 </div>
                 <div style="grid-column: span 2;">
-                    <label for="bs-push-channels">推送渠道（可选：微信|钉钉|tg|邮箱|bark|ntfy|pushplus|server酱）</label>
-                    <input id="bs-push-channels" type="text" placeholder="留空表示关闭推送，多个可用逗号分隔">
+                    <label for="bs-push-channels">推送渠道（可选：server酱|微信|钉钉|tg|邮箱|bark|ntfy|pushplus，可逗号分隔）</label>
+                    <input id="bs-push-channels" type="text" placeholder="留空表示关闭推送，例如：server酱">
+                </div>
+                <div style="grid-column: span 2;">
+                    <label for="bs-serverchan-key">Server酱 SendKey（自动支持最新 Max <code>scx-...</code> / SC3 / Turbo）<span id="bs-serverchan-status" class="muted" style="margin-left:6px;"></span></label>
+                    <input id="bs-serverchan-key" type="password" autocomplete="new-password" placeholder="粘贴 scx-<uid>-...（已配置时留空保存将保留原密钥）">
                 </div>
             </div>
             <div class="checkbox-row">

@@ -43,6 +43,8 @@ _LOG_SECRET_PATTERNS = (
     (re.compile(r"(?i)(access_token|token|password|passwd|secret|sendkey|key)=([^&\s]+)"), r"\1=***"),
     (re.compile(r"(?i)(cookie\s*[:=]\s*)([^\r\n]+)"), r"\1***"),
     (re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@"), r"\1\2:***@"),
+    (re.compile(r"(?i)\bscx-\d+-[A-Za-z0-9_-]+"), "scx-***"),
+    (re.compile(r"(?i)\bsctp\d+t[A-Za-z0-9_-]+"), "sctp***"),
 )
 
 
@@ -179,6 +181,17 @@ def read_basic_settings(
     if fmt not in VIDEO_FORMAT_CHOICES:
         fmt = "ts"
 
+    raw_sc_key = get_opt("推送配置", "server酱SendKey", "")
+    sc_mode = ""
+    if raw_sc_key:
+        first_sc = raw_sc_key.replace("，", ",").split(",")[0].strip()
+        if re.match(r"^(?:https?://\d+\.max\.ft07\.com/|scx-\d+-)", first_sc, re.I):
+            sc_mode = "Max"
+        elif re.match(r"^sctp\d+t", first_sc, re.I):
+            sc_mode = "SC3"
+        else:
+            sc_mode = "Turbo"
+
     return {
         "delay_seconds": as_int(get_opt("录制设置", "循环时间(秒)", "600"), 600),
         "default_quality": quality,
@@ -192,6 +205,8 @@ def read_basic_settings(
         "push_on_start": as_bool(get_opt("推送配置", "开播推送开启(是/否)", "是"), True),
         "push_on_end": as_bool(get_opt("推送配置", "关播推送开启(是/否)", "否"), False),
         "notify_only": as_bool(get_opt("推送配置", "只推送通知不录制(是/否)", "否"), False),
+        "server_chan_configured": bool(raw_sc_key),
+        "server_chan_mode": sc_mode,
         "test_push_available": test_push_available,
     }
 
@@ -267,6 +282,16 @@ def update_basic_settings(
         push_updates["关播推送开启(是/否)"] = parse_bool_zh(payload["push_on_end"])
     if "notify_only" in payload:
         push_updates["只推送通知不录制(是/否)"] = parse_bool_zh(payload["notify_only"])
+    if payload.get("clear_server_chan_key") is True:
+        push_updates["server酱SendKey"] = ""
+    elif "server_chan_key" in payload:
+        sc_key = str(payload["server_chan_key"] or "").strip()
+        if "\r" in sc_key or "\n" in sc_key:
+            raise ValueError("Server酱 SendKey 不能包含换行符")
+        if len(sc_key) > 512:
+            raise ValueError("Server酱 SendKey 过长")
+        if sc_key:
+            push_updates["server酱SendKey"] = sc_key
 
     updates: Dict[str, Dict[str, str]] = {}
     if rec_updates:

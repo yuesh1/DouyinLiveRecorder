@@ -309,6 +309,14 @@ function renderBasicSettings(settings) {
     document.getElementById('bs-disk-limit').value = settings.disk_limit_gb ?? 1.0;
     document.getElementById('bs-max-threads').value = settings.max_threads ?? 3;
     document.getElementById('bs-push-channels').value = settings.push_channels || '';
+    const scInput = document.getElementById('bs-serverchan-key');
+    const scStatus = document.getElementById('bs-serverchan-status');
+    if (scInput) scInput.value = '';
+    if (scStatus) {
+        scStatus.textContent = settings.server_chan_configured
+            ? `（已配置${settings.server_chan_mode ? ' · ' + settings.server_chan_mode : ''}，留空保留原密钥）`
+            : '（未配置）';
+    }
     document.getElementById('bs-split-enabled').checked = Boolean(settings.split_enabled);
     document.getElementById('bs-convert-mp4').checked = Boolean(settings.convert_to_mp4);
     document.getElementById('bs-push-start').checked = Boolean(settings.push_on_start);
@@ -1708,6 +1716,12 @@ basicSettingsForm.addEventListener('submit', async (event) => {
     btn.disabled = true;
     btn.textContent = '保存中...';
     try {
+        const scKeyVal = (document.getElementById('bs-serverchan-key')?.value || '').trim();
+        let channelsVal = document.getElementById('bs-push-channels').value.trim();
+        if (scKeyVal && !channelsVal) {
+            channelsVal = 'server酱';
+            document.getElementById('bs-push-channels').value = channelsVal;
+        }
         const payload = {
             delay_seconds: Number(document.getElementById('bs-delay').value),
             default_quality: document.getElementById('bs-quality').value,
@@ -1715,13 +1729,16 @@ basicSettingsForm.addEventListener('submit', async (event) => {
             split_seconds: Number(document.getElementById('bs-split-seconds').value),
             disk_limit_gb: Number(document.getElementById('bs-disk-limit').value),
             max_threads: Number(document.getElementById('bs-max-threads').value),
-            push_channels: document.getElementById('bs-push-channels').value.trim(),
+            push_channels: channelsVal,
             split_enabled: document.getElementById('bs-split-enabled').checked,
             convert_to_mp4: document.getElementById('bs-convert-mp4').checked,
             push_on_start: document.getElementById('bs-push-start').checked,
             push_on_end: document.getElementById('bs-push-end').checked,
             notify_only: document.getElementById('bs-notify-only').checked
         };
+        if (scKeyVal) {
+            payload.server_chan_key = scKeyVal;
+        }
         const data = await fetchJSON('/api/settings/basic', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },

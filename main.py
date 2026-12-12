@@ -495,6 +495,12 @@ def build_server_chan_title(record_name: str, content: str, default_title: str) 
     return title if len(title) <= max_len else title[:max_len - 1] + '…'
 
 
+def _channel_enabled(platform: str, configured_upper: str) -> bool:
+    if platform == 'SERVER酱':
+        return any(alias in configured_upper for alias in ('SERVER酱', 'SERVERCHAN', 'SCMAX'))
+    return platform in configured_upper
+
+
 def push_message(record_name: str, live_url: str, content: str) -> None:
     msg_title_template = push_message_title.strip() or "直播间状态更新通知"
     if '[直播间名称]' in msg_title_template:
@@ -520,8 +526,9 @@ def push_message(record_name: str, live_url: str, content: str) -> None:
         'PUSHPLUS': lambda: pushplus(pushplus_token, msg_title, content),
     }
 
+    upper_channels = (live_status_push or '').upper()
     for platform, func in push_functions.items():
-        if platform in live_status_push.upper():
+        if _channel_enabled(platform, upper_channels):
             try:
                 result = func()
                 print(f'提示信息：已经将[{record_name}]直播状态消息推送至你的{platform},'
@@ -533,6 +540,18 @@ def push_message(record_name: str, live_url: str, content: str) -> None:
 def test_push_channels() -> dict[str, Any]:
     """触发一次面向所有已启用推送渠道的测试消息，返回逐渠道结果。"""
     configured_channels = (globals().get('live_status_push') or '').strip()
+    sc_key_effective = (globals().get('server_chan_key') or '').strip()
+    # 立即回读一次磁盘配置，确保用户在网页保存后立刻点「测试推送」无需等待 3 秒热重载
+    cfg_path = globals().get('config_file')
+    if cfg_path and os.path.isfile(cfg_path):
+        try:
+            fresh_cfg = configparser.RawConfigParser()
+            fresh_cfg.read(cfg_path, encoding=globals().get('text_encoding', 'utf-8-sig'))
+            if fresh_cfg.has_section('推送配置'):
+                configured_channels = read_config_value(fresh_cfg, '推送配置', '直播状态推送渠道', configured_channels).strip()
+                sc_key_effective = read_config_value(fresh_cfg, '推送配置', 'server酱sendkey', sc_key_effective).strip()
+        except Exception:
+            pass
     if not configured_channels:
         raise ValueError("尚未配置任何推送渠道（请在「常用录制与推送设置」中填写推送渠道）")
 
@@ -554,14 +573,14 @@ def test_push_channels() -> dict[str, Any]:
         'NTFY': lambda: ntfy(
             ntfy_api, title=test_title, content=test_content, tags=ntfy_tags, action_url="", email=ntfy_email
         ),
-        'SERVER酱': lambda: server_chan(server_chan_key, test_title, test_content),
+        'SERVER酱': lambda: server_chan(sc_key_effective, test_title, test_content),
         'PUSHPLUS': lambda: pushplus(pushplus_token, test_title, test_content),
     }
 
     results: list[dict[str, Any]] = []
     upper_channels = configured_channels.upper()
     for platform, func in push_functions.items():
-        if platform not in upper_channels:
+        if not _channel_enabled(platform, upper_channels):
             continue
         try:
             res = func() or {}
