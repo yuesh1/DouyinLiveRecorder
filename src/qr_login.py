@@ -568,13 +568,8 @@ class QRLoginManager:
                 page = context.new_page()
                 page.set_default_timeout(15000)
 
-                self._update(session, message="正在打开抖音直播登录页...")
-                page.goto("https://live.douyin.com/", wait_until="domcontentloaded", timeout=30000)
-                if session.cancel_event.wait(2.5):
-                    return
-
-                # 尝试打开登录弹窗（若页面未自动弹出）
-                self._ensure_douyin_login_modal(page)
+                self._update(session, message="正在打开抖音扫码登录页...")
+                page.goto("https://creator.douyin.com/", wait_until="load", timeout=30000)
                 if session.cancel_event.wait(2.0):
                     return
 
@@ -592,11 +587,11 @@ class QRLoginManager:
                     # 1. 检测是否已登录成功（读取含 HttpOnly 的完整 Cookie）
                     dy_cookies = self._extract_douyin_cookies(context)
                     if any(dy_cookies.get(k) for k in _DOUYIN_AUTH_COOKIE_KEYS):
-                        # 等待片刻确保 ttwid / odin_tt 等会话 Cookie 完整落位
+                        self._update(session, status="scanned", message="登录已确认，正在同步 live.douyin.com 会话 Cookie...")
                         time.sleep(1.5)
                         try:
-                            page.goto("https://live.douyin.com/", wait_until="domcontentloaded", timeout=15000)
-                            time.sleep(1.0)
+                            page.goto("https://live.douyin.com/", wait_until="domcontentloaded", timeout=20000)
+                            time.sleep(2.0)
                         except Exception:
                             pass
                         dy_cookies = self._extract_douyin_cookies(context)
@@ -616,23 +611,40 @@ class QRLoginManager:
                         )
                         return
 
-                    # 3. 定期刷新登录弹窗截图，实时反馈「已扫码待确认」等状态
-                    now = time.time()
-                    if now - last_shot_at >= 2.5 or not session.qr_image:
+                    # 3. 检测二维码是否已失效
+                    if ("二维码已失效" in page_text or "二维码已过期" in page_text) and session.qr_image:
                         shot = self._capture_douyin_qr_image(page)
-                        last_shot_at = now
-                        scanned = ("已扫码" in page_text) or ("请在手机上确认" in page_text) or ("扫描成功" in page_text)
+                        self._update(
+                            session,
+                            status="expired",
+                            qr_image=shot or session.qr_image,
+                            message="抖音二维码已失效，请点击刷新重新获取",
+                            finished=True,
+                        )
+                        return
+
+                    # 4. 仅在真实二维码渲染完成后再截图更新，避免展示空白或首页画面
+                    now = time.time()
+                    if now - last_shot_at >= 2.0 or not session.qr_image:
+                        shot = self._capture_douyin_qr_image(page)
                         if shot:
+                            last_shot_at = now
+                            scanned = (
+                                ("已扫码" in page_text)
+                                or ("请在手机上确认" in page_text)
+                                or ("扫描成功" in page_text)
+                                or ("确认登录" in page_text and "扫码登录" in page_text)
+                            )
                             self._update(
                                 session,
                                 status="scanned" if scanned else "waiting",
                                 qr_image=shot,
                                 message="已扫码，请在抖音 App 上点击确认登录" if scanned else "请使用抖音 App 扫描下方二维码登录",
                             )
-                        elif not session.qr_image:
-                            self._ensure_douyin_login_modal(page)
+                        else:
+                            self._update(session, message="正在加载抖音登录二维码，请稍候...")
 
-                    if session.cancel_event.wait(1.5):
+                    if session.cancel_event.wait(1.2):
                         return
             finally:
                 try:
@@ -641,84 +653,36 @@ class QRLoginManager:
                     pass
 
     @staticmethod
-    def _ensure_douyin_login_modal(page: Any) -> None:
-        """若抖音登录弹窗尚未可见，尝试点击页面上的登录入口。"""
-        modal_selectors = [
-            "img[alt*='二维码']",
-            "[class*='qrcode'] img",
-            "[id*='login-full-panel']",
-            "[class*='web-login']",
-        ]
-        for sel in modal_selectors:
-            try:
-                loc = page.locator(sel).first
-                if loc.is_visible(timeout=400):
-                    return
-            except Exception:
-                continue
-
-        login_btn_selectors = [
-            "[data-e2e='login-button']",
-            "button:has-text('登录')",
-            "div[role='button']:has-text('登录')",
-            "text='登录'",
-        ]
-        for sel in login_btn_selectors:
-            try:
-                loc = page.locator(sel).first
-                if loc.is_visible(timeout=800):
-                    loc.click(timeout=2000)
-                    return
-            except Exception:
-                continue
-
-    @staticmethod
     def _capture_douyin_qr_image(page: Any) -> str:
-        """优先截取抖音登录二维码卡片，失败时回退为页面中央登录区域截图。"""
-        selectors = [
-            "[class*='web-login-scan-code']",
-            "[class*='qrcode-container']",
-            "[class*='scan-code']",
-            "[id*='login-full-panel']",
-            "[class*='web-login']",
-            "[role='dialog']",
-        ]
-        for sel in selectors:
-            try:
-                loc = page.locator(sel).first
-                if loc.is_visible(timeout=400):
-                    box = loc.bounding_box()
-                    if box and box.get("width", 0) >= 140 and box.get("height", 0) >= 140:
-                        raw = loc.screenshot(type="png", timeout=4000)
-                        return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
-            except Exception:
-                continue
-
-        # 次优：直接查找页面中的二维码 <img>
+        """定位真实渲染出的方形 Base64 二维码图片并截取二维码区域；未就绪时返回空串。"""
         try:
-            imgs = page.locator("img[src^='data:image']")
-            count = min(imgs.count(), 12)
-            for idx in range(count):
-                loc = imgs.nth(idx)
-                if not loc.is_visible(timeout=300):
-                    continue
-                box = loc.bounding_box()
-                if box and 120 <= box.get("width", 0) <= 420 and 120 <= box.get("height", 0) <= 420:
-                    raw = loc.screenshot(type="png", timeout=4000)
-                    return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
-        except Exception:
-            pass
-
-        # 最后兜底：截取视口居中区域（通常覆盖居中登录弹窗）
-        try:
-            raw = page.screenshot(
-                type="png",
-                clip={"x": 320, "y": 110, "width": 640, "height": 620},
-                timeout=4000,
-            )
-            return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+            qr_box = page.evaluate("""() => {
+                for (const img of document.querySelectorAll('img')) {
+                    const src = img.getAttribute('src') || '';
+                    if (!src.startsWith('data:image/')) continue;
+                    if (src.length < 400) continue;
+                    const r = img.getBoundingClientRect();
+                    if (r.width >= 130 && r.width <= 360 && r.height >= 130 && r.height <= 360 && Math.abs(r.width - r.height) <= 24) {
+                        return { x: r.x, y: r.y, width: r.width, height: r.height };
+                    }
+                }
+                return null;
+            }""")
+            if isinstance(qr_box, dict):
+                pad = 24
+                clip_x = max(0, float(qr_box["x"]) - pad)
+                clip_y = max(0, float(qr_box["y"]) - pad)
+                clip_w = float(qr_box["width"]) + pad * 2
+                clip_h = float(qr_box["height"]) + pad * 2
+                raw = page.screenshot(
+                    type="png",
+                    clip={"x": clip_x, "y": clip_y, "width": clip_w, "height": clip_h},
+                    timeout=4000,
+                )
+                return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
         except Exception:
             return ""
+        return ""
 
     @staticmethod
     def _safe_page_text(page: Any) -> str:
@@ -731,6 +695,7 @@ class QRLoginManager:
     @staticmethod
     def _extract_douyin_cookies(context: Any) -> Dict[str, str]:
         cookies = context.cookies([
+            "https://creator.douyin.com",
             "https://live.douyin.com",
             "https://www.douyin.com",
             "https://douyin.com",
