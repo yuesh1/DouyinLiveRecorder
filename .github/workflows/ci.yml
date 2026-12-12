@@ -50,6 +50,8 @@ jobs:
             src/lifecycle.py \
             src/media_probe.py \
             src/media_stream.py \
+            src/platform_guard.py \
+            src/proxy_provider.py \
             src/qr_login.py \
             src/retention.py \
             src/shutdown.py \

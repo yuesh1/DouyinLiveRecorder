@@ -30,6 +30,7 @@ from .config_store import (
 )
 from .lifecycle import RoomHealthTracker, atomic_write_lines, normalize_url
 from .media_probe import MediaProbeCache
+from .platform_guard import detect_platform
 from .media_stream import (
     REMUX_MEDIA_EXTENSIONS,
     VIDEO_CONTENT_TYPES,
@@ -158,6 +159,7 @@ class DashboardState:
                 "quality": quality,
                 "url": url,
                 "anchor": anchor,
+                "platform": detect_platform(url),
                 "commented": commented,
                 "raw": raw_line.rstrip("\r\n"),
             })

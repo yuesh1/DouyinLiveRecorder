@@ -590,6 +590,66 @@ button:hover {
     white-space: nowrap;
     margin-right: 0;
 }
+.platform-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 6px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    white-space: nowrap;
+    background: rgba(148, 163, 184, 0.18);
+    color: #cbd5e1;
+}
+.platform-douyin { background: rgba(244, 63, 94, 0.2); color: #fda4af; }
+.platform-kuaishou { background: rgba(249, 115, 22, 0.22); color: #fdba74; }
+.platform-bilibili { background: rgba(56, 189, 248, 0.22); color: #7dd3fc; }
+.platform-xhs { background: rgba(239, 68, 68, 0.22); color: #fca5a5; }
+.platform-huya { background: rgba(234, 179, 8, 0.22); color: #fde047; }
+.platform-douyu { background: rgba(245, 158, 11, 0.22); color: #fcd34d; }
+.platform-tiktok { background: rgba(45, 212, 191, 0.2); color: #5eead4; }
+.platform-youtube { background: rgba(220, 38, 38, 0.22); color: #fca5a5; }
+.platform-twitch { background: rgba(168, 85, 247, 0.22); color: #d8b4fe; }
+.platform-group {
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 12px;
+    margin-bottom: 14px;
+    overflow: hidden;
+    background: rgba(15, 23, 42, 0.28);
+}
+.platform-group:last-child {
+    margin-bottom: 0;
+}
+.platform-group-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 14px;
+    background: rgba(15, 23, 42, 0.55);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.15);
+    flex-wrap: wrap;
+}
+.platform-group-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+    font-size: 0.92rem;
+}
+.platform-group-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 0.82rem;
+    color: var(--muted);
+}
+.platform-group table {
+    margin: 0;
+}
+.platform-group th, .platform-group td {
+    padding: 8px 10px;
+}
 .qr-modal-content {
     max-width: 480px;
 }

@@ -47,7 +47,10 @@
                 <button id="open-import-btn" class="btn-small" style="background:#0284c7;color:white;margin-right:0;">＋ 批量导入</button>
             </div>
             <div class="toolbar">
-                <input id="room-search" type="search" class="filter-input" placeholder="搜索主播或链接...">
+                <input id="room-search" type="search" class="filter-input" placeholder="搜索主播、平台或链接...">
+                <select id="room-platform-filter" class="filter-select">
+                    <option value="all">全部平台</option>
+                </select>
                 <select id="room-status-filter" class="filter-select">
                     <option value="all">全部状态</option>
                     <option value="recording">正在录制</option>
@@ -55,6 +58,9 @@
                     <option value="paused">已暂停</option>
                     <option value="error">检测异常</option>
                 </select>
+                <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:0.85rem;color:var(--muted);">
+                    <input id="room-group-by-platform" type="checkbox" class="checkbox" style="margin-right:0;" checked> 按平台分组
+                </label>
                 <button id="toggle-select-btn" class="btn-small">批量操作</button>
                 <button id="select-all-btn" class="btn-small" style="display:none;">全选</button>
                 <button id="batch-pause-btn" class="btn-small btn-toggle" style="display:none;">批量暂停</button>

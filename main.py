@@ -43,6 +43,8 @@ from src.shutdown import ShutdownCoordinator, stop_process_gracefully
 from src.webdav_client import WebDavUploader
 from src.utils import logger
 from src import utils
+from src.platform_guard import PlatformRateLimiter, detect_platform
+from src.proxy_provider import StaticProxyProvider, load_proxy_provider
 from src.watchdog import (
     DEFAULT_DISK_CHECK_INTERVAL,
     DEFAULT_STALL_CHECK_INTERVAL,
@@ -78,6 +80,16 @@ nas_restart_at: float | None = None
 shutdown_coordinator = ShutdownCoordinator()
 lifecycle = RoomLifecycleController()
 room_health = RoomHealthTracker()
+platform_limiter = PlatformRateLimiter()
+proxy_provider = load_proxy_provider(
+    fallback=StaticProxyProvider(
+        proxy_addr_getter=lambda: globals().get('proxy_addr'),
+        proxy_addr_bak_getter=lambda: globals().get('proxy_addr_bak'),
+        enable_platforms_getter=lambda: globals().get('enable_proxy_platform_list') or (),
+        extra_platforms_getter=lambda: globals().get('extra_enable_proxy_platform_list') or (),
+    ),
+    logger=logger,
+)
 running_list_lock = threading.Lock()
 empty_url_prompt_logged = False
 last_retention_check_at = 0.0
@@ -930,27 +942,29 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
             count_time = time.time()
             retry = 0
             record_quality = get_quality_code(record_quality_zh)
-            proxy_address = proxy_addr
-            platform = '未知平台'
+            platform = detect_platform(record_url)
             live_domain = '/'.join(record_url.split('/')[0:3])
-
-            if proxy_addr:
-                proxy_address = None
-                for platform in enable_proxy_platform_list:
-                    if platform and platform.strip() in record_url:
-                        proxy_address = proxy_addr
-                        break
-
-            if not proxy_address:
-                if extra_enable_proxy_platform_list:
-                    for pt in extra_enable_proxy_platform_list:
-                        if pt and pt.strip() in record_url:
-                            proxy_address = proxy_addr_bak or None
+            proxy_address = proxy_provider.get_proxy(platform, record_url)
 
             # print(f'\r代理地址:{proxy_address}')
             # print(f'\r全局代理:{global_proxy}')
             while True:
+                slot_token = None
                 try:
+                    proxy_address = proxy_provider.get_proxy(platform, record_url)
+                    slot_token = platform_limiter.acquire(
+                        platform,
+                        wait_fn=lambda sec: lifecycle.sleep_or_stop(record_url, sec),
+                        should_stop=lambda: (
+                            lifecycle.should_stop_url(record_url)
+                            or record_url in url_comments
+                            or exit_recording
+                            or shutdown_coordinator.is_shutting_down
+                        ),
+                    )
+                    if slot_token is None:
+                        clear_record_info(f'序号{count_variable} {anchor_name or record_url}', record_url)
+                        return
                     port_info = []
                     if record_url.find("douyin.com/") > -1:
                         platform = '抖音直播'
@@ -1418,11 +1432,17 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                             port_info['m3u8_url'] = record_url
 
                     else:
+                        platform_limiter.release(slot_token)
+                        slot_token = None
                         logger.error(f'{record_url} {platform}直播地址')
                         with running_list_lock:
                             if record_url in running_list:
                                 running_list.remove(record_url)
                         return
+
+                    # 检测请求已完成，在进入录制前立即释放同平台串行锁
+                    platform_limiter.release(slot_token)
+                    slot_token = None
 
                     if anchor_name:
                         if '主播:' in anchor_name:
@@ -1436,12 +1456,16 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                     if not port_info.get("anchor_name", ''):
                         print(f'序号{count_variable} 网址内容获取失败,进行重试中...获取失败的地址是:{url_data}')
+                        platform_limiter.record_failure(platform)
+                        proxy_provider.report_failure(platform, proxy_address, reason="未获取到直播间信息")
                         cookie_monitor.record_outcome(platform, failed=True, error_hint="未获取到直播间信息")
                         room_health.record_check(record_url, state="error", platform=platform, error="未获取到直播间信息")
                         with max_request_lock:
                             error_count += 1
                             error_window.append(1)
                     else:
+                        platform_limiter.record_success(platform)
+                        proxy_provider.report_success(platform, proxy_address)
                         cookie_monitor.record_outcome(platform, failed=False)
                         room_health.record_check(
                             record_url,
@@ -2024,6 +2048,11 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                 count_time = time.time()
 
                 except Exception as e:
+                    if slot_token is not None:
+                        platform_limiter.release(slot_token)
+                        slot_token = None
+                    platform_limiter.record_failure(platform)
+                    proxy_provider.report_failure(platform, proxy_address, reason=str(e))
                     logger.error(f"错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
                     cookie_monitor.record_outcome(platform, failed=True, error_hint=str(e))
                     room_health.record_check(record_url, state="error", platform=platform, error=str(e))

@@ -605,72 +605,92 @@ function renderCookieHealth(cookiesMap, platformsList, qrPlatformsList) {
     });
 }
 
-function renderRooms(rooms) {
-    cachedRooms = Array.isArray(rooms) ? rooms : [];
-    if (!cachedRooms.length) {
-        selectedRooms.clear();
-        roomsContainer.innerHTML = '<p>尚未配置直播间。</p>';
-        document.getElementById('selected-count').textContent = '';
-        return;
+const PLATFORM_BADGE_MAP = {
+    '抖音直播': { label: '抖音', cls: 'platform-douyin' },
+    '快手直播': { label: '快手', cls: 'platform-kuaishou' },
+    'B站直播': { label: 'B站', cls: 'platform-bilibili' },
+    '小红书直播': { label: '小红书', cls: 'platform-xhs' },
+    '虎牙直播': { label: '虎牙', cls: 'platform-huya' },
+    '斗鱼直播': { label: '斗鱼', cls: 'platform-douyu' },
+    'TikTok直播': { label: 'TikTok', cls: 'platform-tiktok' },
+    'YouTube直播': { label: 'YouTube', cls: 'platform-youtube' },
+    'Twitch直播': { label: 'Twitch', cls: 'platform-twitch' },
+};
+
+function getRoomPlatform(room) {
+    if (room && room.platform) return room.platform;
+    if (room && room.health && room.health.platform) return room.health.platform;
+    const u = String((room && room.url) || '').toLowerCase();
+    if (u.includes('douyin.com')) return '抖音直播';
+    if (u.includes('kuaishou.com')) return '快手直播';
+    if (u.includes('bilibili.com')) return 'B站直播';
+    if (u.includes('xiaohongshu.com') || u.includes('xhslink.com')) return '小红书直播';
+    if (u.includes('huya.com')) return '虎牙直播';
+    if (u.includes('douyu.com')) return '斗鱼直播';
+    if (u.includes('tiktok.com')) return 'TikTok直播';
+    if (u.includes('youtube.com') || u.includes('youtu.be')) return 'YouTube直播';
+    if (u.includes('twitch.tv')) return 'Twitch直播';
+    return '其他平台';
+}
+
+function renderPlatformBadge(platform) {
+    const info = PLATFORM_BADGE_MAP[platform] || { label: platform || '其他', cls: '' };
+    return `<span class="platform-badge ${info.cls}">${escapeHTML(info.label)}</span>`;
+}
+
+function syncRoomPlatformFilterOptions(rooms) {
+    const select = document.getElementById('room-platform-filter');
+    if (!select) return;
+    const prev = select.value || 'all';
+    const counts = new Map();
+    for (const room of rooms) {
+        const plat = getRoomPlatform(room);
+        counts.set(plat, (counts.get(plat) || 0) + 1);
     }
-
-    // 清理已不存在的旧勾选，但保留仍在列表中的勾选（避免每 10 秒刷新丢失）
-    const validUrls = new Set(cachedRooms.map(r => r.url));
-    for (const u of Array.from(selectedRooms)) {
-        if (!validUrls.has(u)) selectedRooms.delete(u);
+    const ordered = Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'));
+    const options = [`<option value="all">全部平台 (${rooms.length})</option>`];
+    for (const [plat, count] of ordered) {
+        options.push(`<option value="${escapeHTML(plat)}">${escapeHTML(plat)} (${count})</option>`);
     }
-
-    const keyword = (document.getElementById('room-search')?.value || '').trim().toLowerCase();
-    const statusFilter = document.getElementById('room-status-filter')?.value || 'all';
-    const filtered = cachedRooms.filter(room => {
-        const isRecording = cachedLiveByUrl.has(room.url);
-        const hasError = !room.commented && room.health && Number(room.health.consecutive_errors || 0) > 0;
-        if (statusFilter === 'recording' && !isRecording) return false;
-        if (statusFilter === 'active' && room.commented) return false;
-        if (statusFilter === 'paused' && !room.commented) return false;
-        if (statusFilter === 'error' && !hasError) return false;
-        if (keyword) {
-            const hay = `${room.anchor || ''} ${room.url || ''} ${room.quality || ''}`.toLowerCase();
-            if (!hay.includes(keyword)) return false;
-        }
-        return true;
-    });
-
-    if (!filtered.length) {
-        roomsContainer.innerHTML = '<p class="muted">没有符合当前筛选条件的直播间。</p>';
-        updateSelectedCountText();
-        return;
+    select.innerHTML = options.join('');
+    if (prev !== 'all' && counts.has(prev)) {
+        select.value = prev;
+    } else {
+        select.value = 'all';
     }
+}
 
-    const rows = filtered.map(room => {
-        const liveInfo = cachedLiveByUrl.get(room.url);
-        const health = room.health || null;
-        const errCount = (!room.commented && health) ? Number(health.consecutive_errors || 0) : 0;
-        let statusHtml = room.commented
-            ? '<span class="pill">已暂停</span>'
-            : '<span class="pill" style="background:rgba(74,222,128,0.15);color:var(--success);">监控中</span>';
-        if (liveInfo) {
-            const rate = liveInfo.bitrate ? ` · ${escapeHTML(liveInfo.bitrate)}` : '';
-            statusHtml = `<span class="pill pill-live">● 录制中${rate}</span>`;
-        } else if (errCount > 0) {
-            const errHint = escapeHTML(health.last_error || '检测异常');
-            statusHtml = `<span class="pill pill-error" title="${errHint}">异常 (${errCount}次)</span>`;
-        }
-        let healthSub = '';
-        if (health && health.last_checked_at && !room.commented) {
-            const rel = formatRelativeTime(health.last_checked_at);
-            const errLine = errCount > 0 && health.last_error
-                ? ` · ${escapeHTML(health.last_error.slice(0, 36))}`
-                : '';
-            healthSub = `<div class="muted" title="最近检测：${escapeHTML(health.last_checked_at)}">检测: ${escapeHTML(rel)}${errLine}</div>`;
-        }
-        const checkedAttr = selectedRooms.has(room.url) ? 'checked' : '';
-        const checkBtnHtml = !room.commented
-            ? `<button class="btn-check" data-url="${escapeHTML(room.url)}" data-anchor="${escapeHTML(room.anchor || '未命名')}">检测</button>`
+function buildRoomRowHtml(room, showPlatformCol) {
+    const plat = getRoomPlatform(room);
+    const liveInfo = cachedLiveByUrl.get(room.url);
+    const health = room.health || null;
+    const errCount = (!room.commented && health) ? Number(health.consecutive_errors || 0) : 0;
+    let statusHtml = room.commented
+        ? '<span class="pill">已暂停</span>'
+        : '<span class="pill" style="background:rgba(74,222,128,0.15);color:var(--success);">监控中</span>';
+    if (liveInfo) {
+        const rate = liveInfo.bitrate ? ` · ${escapeHTML(liveInfo.bitrate)}` : '';
+        statusHtml = `<span class="pill pill-live">● 录制中${rate}</span>`;
+    } else if (errCount > 0) {
+        const errHint = escapeHTML(health.last_error || '检测异常');
+        statusHtml = `<span class="pill pill-error" title="${errHint}">异常 (${errCount}次)</span>`;
+    }
+    let healthSub = '';
+    if (health && health.last_checked_at && !room.commented) {
+        const rel = formatRelativeTime(health.last_checked_at);
+        const errLine = errCount > 0 && health.last_error
+            ? ` · ${escapeHTML(health.last_error.slice(0, 36))}`
             : '';
-        return `
+        healthSub = `<div class="muted" title="最近检测：${escapeHTML(health.last_checked_at)}">检测: ${escapeHTML(rel)}${errLine}</div>`;
+    }
+    const checkedAttr = selectedRooms.has(room.url) ? 'checked' : '';
+    const checkBtnHtml = !room.commented
+        ? `<button class="btn-check" data-url="${escapeHTML(room.url)}" data-anchor="${escapeHTML(room.anchor || '未命名')}">检测</button>`
+        : '';
+    return `
         <tr>
             ${batchMode ? `<td><input type="checkbox" class="checkbox room-checkbox" data-url="${escapeHTML(room.url)}" ${checkedAttr}></td>` : ''}
+            ${showPlatformCol ? `<td>${renderPlatformBadge(plat)}</td>` : ''}
             <td>${escapeHTML(room.anchor || '未命名')}</td>
             <td>${escapeHTML(room.quality)}</td>
             <td><div>${statusHtml}</div>${healthSub}</td>
@@ -687,22 +707,118 @@ function renderRooms(rooms) {
             </td>
         </tr>
     `;
-    }).join('');
-    roomsContainer.innerHTML = `
-        <table>
-            <thead>
-                <tr>
-                    ${batchMode ? '<th style="width:40px;"></th>' : ''}
-                    <th>主播</th>
-                    <th>画质</th>
-                    <th>状态</th>
-                    <th>链接</th>
-                    <th>操作</th>
-                </tr>
-            </thead>
-            <tbody>${rows}</tbody>
-        </table>
-    `;
+}
+
+function renderRooms(rooms) {
+    cachedRooms = Array.isArray(rooms) ? rooms : [];
+    syncRoomPlatformFilterOptions(cachedRooms);
+    if (!cachedRooms.length) {
+        selectedRooms.clear();
+        roomsContainer.innerHTML = '<p>尚未配置直播间。</p>';
+        document.getElementById('selected-count').textContent = '';
+        return;
+    }
+
+    // 清理已不存在的旧勾选，但保留仍在列表中的勾选（避免每 10 秒刷新丢失）
+    const validUrls = new Set(cachedRooms.map(r => r.url));
+    for (const u of Array.from(selectedRooms)) {
+        if (!validUrls.has(u)) selectedRooms.delete(u);
+    }
+
+    const keyword = (document.getElementById('room-search')?.value || '').trim().toLowerCase();
+    const platformFilter = document.getElementById('room-platform-filter')?.value || 'all';
+    const statusFilter = document.getElementById('room-status-filter')?.value || 'all';
+    const groupByPlatform = Boolean(document.getElementById('room-group-by-platform')?.checked);
+
+    const filtered = cachedRooms.filter(room => {
+        const plat = getRoomPlatform(room);
+        const isRecording = cachedLiveByUrl.has(room.url);
+        const hasError = !room.commented && room.health && Number(room.health.consecutive_errors || 0) > 0;
+        if (platformFilter !== 'all' && plat !== platformFilter) return false;
+        if (statusFilter === 'recording' && !isRecording) return false;
+        if (statusFilter === 'active' && room.commented) return false;
+        if (statusFilter === 'paused' && !room.commented) return false;
+        if (statusFilter === 'error' && !hasError) return false;
+        if (keyword) {
+            const hay = `${room.anchor || ''} ${plat} ${room.url || ''} ${room.quality || ''}`.toLowerCase();
+            if (!hay.includes(keyword)) return false;
+        }
+        return true;
+    });
+
+    if (!filtered.length) {
+        roomsContainer.innerHTML = '<p class="muted">没有符合当前筛选条件的直播间。</p>';
+        updateSelectedCountText();
+        return;
+    }
+
+    if (groupByPlatform) {
+        const groups = new Map();
+        for (const room of filtered) {
+            const plat = getRoomPlatform(room);
+            if (!groups.has(plat)) groups.set(plat, []);
+            groups.get(plat).push(room);
+        }
+        const sortedGroups = Array.from(groups.entries()).sort(
+            (a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], 'zh-CN')
+        );
+        roomsContainer.innerHTML = sortedGroups.map(([plat, items]) => {
+            const activeCnt = items.filter(r => !r.commented).length;
+            const liveCnt = items.filter(r => cachedLiveByUrl.has(r.url)).length;
+            const pausedCnt = items.length - activeCnt;
+            const metaParts = [`共 ${items.length} 间`];
+            if (liveCnt > 0) metaParts.push(`录制中 ${liveCnt}`);
+            if (activeCnt > 0) metaParts.push(`监控中 ${activeCnt}`);
+            if (pausedCnt > 0) metaParts.push(`已暂停 ${pausedCnt}`);
+            const rows = items.map(room => buildRoomRowHtml(room, false)).join('');
+            return `
+                <div class="platform-group">
+                    <div class="platform-group-header">
+                        <div class="platform-group-title">
+                            ${renderPlatformBadge(plat)}
+                            <span>${escapeHTML(plat)}</span>
+                        </div>
+                        <div class="platform-group-meta">${escapeHTML(metaParts.join(' · '))}</div>
+                    </div>
+                    <div class="table-scroll">
+                        <table>
+                            <thead>
+                                <tr>
+                                    ${batchMode ? '<th style="width:40px;"></th>' : ''}
+                                    <th>主播</th>
+                                    <th>画质</th>
+                                    <th>状态</th>
+                                    <th>链接</th>
+                                    <th>操作</th>
+                                </tr>
+                            </thead>
+                            <tbody>${rows}</tbody>
+                        </table>
+                    </div>
+                </div>
+            `;
+        }).join('');
+    } else {
+        const rows = filtered.map(room => buildRoomRowHtml(room, true)).join('');
+        roomsContainer.innerHTML = `
+            <div class="table-scroll">
+                <table>
+                    <thead>
+                        <tr>
+                            ${batchMode ? '<th style="width:40px;"></th>' : ''}
+                            <th>平台</th>
+                            <th>主播</th>
+                            <th>画质</th>
+                            <th>状态</th>
+                            <th>链接</th>
+                            <th>操作</th>
+                        </tr>
+                    </thead>
+                    <tbody>${rows}</tbody>
+                </table>
+            </div>
+        `;
+    }
 
     roomsContainer.querySelectorAll('.btn-check').forEach(btn => btn.addEventListener('click', handleCheckNow));
     roomsContainer.querySelectorAll('.btn-delete').forEach(btn => btn.addEventListener('click', handleDelete));
@@ -1618,7 +1734,9 @@ document.getElementById('batch-resume-btn').addEventListener('click', () => batc
 document.getElementById('batch-delete-btn').addEventListener('click', batchDelete);
 
 document.getElementById('room-search').addEventListener('input', () => renderRooms(cachedRooms));
+document.getElementById('room-platform-filter').addEventListener('change', () => renderRooms(cachedRooms));
 document.getElementById('room-status-filter').addEventListener('change', () => renderRooms(cachedRooms));
+document.getElementById('room-group-by-platform').addEventListener('change', () => renderRooms(cachedRooms));
 
 document.getElementById('open-import-btn').addEventListener('click', () => {
     importAlert.innerHTML = '';
