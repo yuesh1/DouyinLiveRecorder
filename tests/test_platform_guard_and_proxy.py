@@ -207,6 +207,31 @@ class TestPlatformGuardAndProxyPlugin(unittest.TestCase):
             self.assertEqual(data["rooms"][1]["platform"], "快手直播")
             self.assertTrue(data["rooms"][1]["commented"])
 
+    def test_kuaishou_offline_uses_profile_api_without_hitting_html(self):
+        import asyncio
+        from unittest.mock import patch
+        from src import spider
+
+        called_urls = []
+
+        async def fake_async_req(url, **kwargs):
+            called_urls.append(url)
+            return json.dumps({
+                "data": {
+                    "result": 1,
+                    "live": {"living": False, "author": {"living": False}},
+                    "list": [{"author": {"name": "讲者陈州", "id": "CZ011011011"}}],
+                }
+            })
+
+        with patch.object(spider, "async_req", side_effect=fake_async_req):
+            res = asyncio.run(spider.get_kuaishou_stream_data("https://live.kuaishou.com/u/CZ011011011", cookies="did=1"))
+
+        self.assertEqual(len(called_urls), 1)
+        self.assertIn("live_api/profile/public", called_urls[0])
+        self.assertEqual(res["anchor_name"], "讲者陈州")
+        self.assertFalse(res["is_live"])
+
 
 if __name__ == "__main__":
     unittest.main()

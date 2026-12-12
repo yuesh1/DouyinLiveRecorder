@@ -1130,25 +1130,55 @@ videoPlayer.addEventListener('error', () => {
     playerStatus.textContent = '视频加载失败，请检查文件完整性或点击「下载原文件」观看。';
 });
 
+const TAB_META = {
+    monitor: {
+        title: '监控总览',
+        subtitle: '实时查看开播录制状态，按平台分组管理全部监控房间',
+    },
+    recordings: {
+        title: '录播库',
+        subtitle: '在线预览播放、按主播筛选、管理录播文件与自动清理策略',
+    },
+    credentials: {
+        title: 'Cookie 与账号',
+        subtitle: '支持抖音 / 快手 / B站网页一键扫码获取 Cookie，实时监控凭证健康',
+    },
+    settings: {
+        title: '系统与推送设置',
+        subtitle: '热更新录制参数、Server酱 Max 推送通知与 NAS 归档路径',
+    },
+    logs: {
+        title: '运行日志',
+        subtitle: '实时查看已脱敏的系统运行与流解析日志',
+    },
+};
+
 function switchTab(tabName) {
+    if (!TAB_META[tabName]) tabName = 'monitor';
     currentTab = tabName;
 
-    // 更新标签页按钮状态
-    document.querySelectorAll('.tab').forEach(tab => {
-        if (tab.dataset.tab === tabName) {
-            tab.classList.add('active');
+    // 更新侧边栏导航状态
+    document.querySelectorAll('.nav-item').forEach(item => {
+        if (item.dataset.tab === tabName) {
+            item.classList.add('active');
         } else {
-            tab.classList.remove('active');
+            item.classList.remove('active');
         }
     });
 
-    // 更新标签页内容显示
+    // 更新顶部标题与副标题
+    const titleEl = document.getElementById('page-title');
+    const subEl = document.getElementById('page-subtitle');
+    if (titleEl) titleEl.textContent = TAB_META[tabName].title;
+    if (subEl) subEl.textContent = TAB_META[tabName].subtitle;
+
+    // 更新主工作区视图
     document.querySelectorAll('.tab-content').forEach(content => {
         content.classList.remove('active');
     });
-    document.getElementById(`tab-${tabName}`).classList.add('active');
+    const targetPanel = document.getElementById(`tab-${tabName}`);
+    if (targetPanel) targetPanel.classList.add('active');
 
-    // 加载对应标签页的数据
     if (tabName === 'recordings') {
         loadRecordings();
     } else if (tabName === 'logs') {
@@ -1164,8 +1194,9 @@ let retentionDirty = false;
 
 function renderRecordingStats(stats) {
     if (!stats || !recordingsStatsEl) return;
-    const topAnchorsHtml = (stats.top_anchors || []).slice(0, 4).map(a =>
-        `<button type="button" class="anchor-tag" data-anchor="${escapeHTML(a.anchor)}">${escapeHTML(a.anchor)} (${escapeHTML(a.count)} · ${escapeHTML(a.size_gb)}GB)</button>`
+    recordingsStatsEl.style.display = 'grid';
+    const topAnchorsHtml = (stats.top_anchors || []).slice(0, 6).map(a =>
+        `<button type="button" class="anchor-chip" data-anchor="${escapeHTML(a.anchor)}">${escapeHTML(a.anchor)} (${escapeHTML(a.count)} · ${escapeHTML(a.size_gb)}GB)</button>`
     ).join('') || '<span class="muted">暂无数据</span>';
     recordingsStatsEl.innerHTML = `
         <div class="stat-card">
@@ -1183,12 +1214,17 @@ function renderRecordingStats(stats) {
             <div class="stat-value">${escapeHTML(stats.total_duration_hours)} 小时</div>
             <div class="stat-sub">已解析元数据 ${escapeHTML(stats.probed_count)} / ${escapeHTML(stats.total_files)}</div>
         </div>
-        <div class="stat-card">
-            <div class="stat-label">录播最多主播（点击筛选）</div>
-            <div class="anchor-tags">${topAnchorsHtml}</div>
+        <div class="top-anchors-bar">
+            <span>录播最多主播（点击筛选）：</span>
+            ${topAnchorsHtml}
         </div>
     `;
-    recordingsStatsEl.querySelectorAll('.anchor-tag').forEach(btn => {
+    const recBadge = document.getElementById('nav-badge-rec');
+    if (recBadge) {
+        recBadge.textContent = String(stats.total_files || 0);
+        recBadge.hidden = !(stats.total_files > 0);
+    }
+    recordingsStatsEl.querySelectorAll('.anchor-chip').forEach(btn => {
         btn.addEventListener('click', () => {
             const search = document.getElementById('rec-search');
             if (search) {
@@ -1375,18 +1411,85 @@ async function refreshAll() {
             fetchJSON('/api/cookies/health'),
             fetchJSON('/api/settings/basic')
         ]);
-        const diskText = typeof status.disk_free_gb === 'number' && status.disk_free_gb >= 0
-            ? ` | 剩余空间 ${status.disk_free_gb} GB`
-            : '';
-        const cookieWarn = status.cookie_alerts > 0 ? ` | Cookie 告警 ${status.cookie_alerts}` : '';
-        statusLabel.textContent = `监控中 ${status.monitoring} 个直播${diskText}${cookieWarn} | 更新时间 ${new Date(status.timestamp).toLocaleTimeString()}`;
-        diskWarningBadge.style.display = status.disk_paused ? 'inline-flex' : 'none';
-        logoutButton.style.display = status.auth_enabled ? 'inline-block' : 'none';
+        const timeStr = new Date(status.timestamp).toLocaleTimeString();
+        statusLabel.textContent = status.disk_paused
+            ? `磁盘不足暂停 · ${timeStr}`
+            : `运行正常 · ${timeStr}`;
+        if (diskWarningBadge) {
+            diskWarningBadge.style.display = status.disk_paused ? 'inline-flex' : 'none';
+        }
+        const statusPulse = document.getElementById('status-pulse');
+        if (statusPulse) {
+            statusPulse.style.background = status.disk_paused ? 'var(--od-danger-text)' : 'var(--od-success-text)';
+        }
+        logoutButton.style.display = status.auth_enabled ? 'inline-flex' : 'none';
         renderDiskMeter(status);
         const liveList = live.live || [];
+        const roomList = rooms.rooms || [];
         cachedLiveByUrl = new Map(liveList.filter(i => i.live_url).map(i => [i.live_url, i]));
+
+        // 更新顶部 KPI 卡片与侧边栏计数角标
+        const kpiLive = document.getElementById('kpi-live-count');
+        const kpiLiveSub = document.getElementById('kpi-live-sub');
+        if (kpiLive) kpiLive.textContent = String(liveList.length);
+        if (kpiLiveSub) {
+            kpiLiveSub.textContent = liveList.length > 0
+                ? `${liveList.map(i => i.anchor || '直播中').slice(0, 2).join('、')}`
+                : '当前暂无直播写入';
+        }
+        const activeRoomsCount = roomList.filter(r => !r.commented).length;
+        const errorRoomsCount = roomList.filter(r => !r.commented && r.health && Number(r.health.consecutive_errors || 0) > 0).length;
+        const kpiRooms = document.getElementById('kpi-rooms-count');
+        const kpiRoomsSub = document.getElementById('kpi-rooms-sub');
+        if (kpiRooms) kpiRooms.textContent = `${activeRoomsCount} / ${roomList.length}`;
+        if (kpiRoomsSub) {
+            kpiRoomsSub.textContent = errorRoomsCount > 0
+                ? `${errorRoomsCount} 间检测异常 · 同平台错峰中`
+                : `全部监控正常 · 同平台错峰中`;
+        }
+        const navRoomsBadge = document.getElementById('nav-badge-rooms');
+        if (navRoomsBadge) {
+            navRoomsBadge.textContent = String(roomList.length);
+            navRoomsBadge.hidden = roomList.length === 0;
+        }
+        const cookieEntries = Object.values(cookiesHealth.cookies || {});
+        const okCookies = cookieEntries.filter(c => c.state === 'ok').length;
+        const alertCookies = Number(status.cookie_alerts || 0);
+        const kpiCred = document.getElementById('kpi-cred-status');
+        const kpiCredSub = document.getElementById('kpi-cred-sub');
+        if (kpiCred) {
+            if (alertCookies > 0) {
+                kpiCred.textContent = `${alertCookies} 项告警`;
+                kpiCred.style.color = 'var(--od-warning-text)';
+            } else if (cookieEntries.length > 0) {
+                kpiCred.textContent = `${okCookies}/${cookieEntries.length} 正常`;
+                kpiCred.style.color = 'var(--od-success-text)';
+            } else {
+                kpiCred.textContent = '未配置';
+                kpiCred.style.color = 'var(--od-text-secondary)';
+            }
+        }
+        if (kpiCredSub) {
+            kpiCredSub.textContent = alertCookies > 0 ? '点击前往扫码或更新凭证' : '支持抖音/快手/B站扫码获取';
+        }
+        const navCredBadge = document.getElementById('nav-badge-cred');
+        if (navCredBadge) {
+            navCredBadge.textContent = String(alertCookies);
+            navCredBadge.hidden = alertCookies <= 0;
+        }
+        const kpiDisk = document.getElementById('kpi-disk-free');
+        const kpiDiskSub = document.getElementById('kpi-disk-sub');
+        if (kpiDisk && typeof status.disk_free_gb === 'number' && status.disk_free_gb >= 0) {
+            kpiDisk.textContent = `${status.disk_free_gb} GB`;
+            if (kpiDiskSub && typeof status.disk_used_percent === 'number') {
+                kpiDiskSub.textContent = status.disk_paused
+                    ? '空间不足，已自动暂停新录播'
+                    : `已用 ${status.disk_used_percent}% · 共 ${status.disk_total_gb} GB`;
+            }
+        }
+
         renderLive(liveList);
-        renderRooms(rooms.rooms || []);
+        renderRooms(roomList);
         renderCookieHealth(cookiesHealth.cookies || {}, cookiesHealth.platforms || [], cookiesHealth.qr_platforms || []);
         renderBasicSettings(basicSettings.settings || null);
         renderConfig(config.config || {});
@@ -1615,6 +1718,29 @@ wxRoomsContainer.addEventListener('click', async (event) => {
     }
 });
 
+const addRoomModal = document.getElementById('add-room-modal');
+const topbarAddRoomBtn = document.getElementById('topbar-add-room-btn');
+const cancelAddRoomBtn = document.getElementById('cancel-add-room-btn');
+if (topbarAddRoomBtn && addRoomModal) {
+    topbarAddRoomBtn.addEventListener('click', () => {
+        addRoomModal.classList.add('show');
+        const urlInput = document.getElementById('room-url');
+        if (urlInput) setTimeout(() => urlInput.focus(), 40);
+    });
+}
+if (cancelAddRoomBtn && addRoomModal) {
+    cancelAddRoomBtn.addEventListener('click', () => addRoomModal.classList.remove('show'));
+}
+if (addRoomModal) {
+    addRoomModal.addEventListener('click', (e) => {
+        if (e.target === addRoomModal) addRoomModal.classList.remove('show');
+    });
+}
+const kpiCredCard = document.getElementById('kpi-cred-card');
+if (kpiCredCard) {
+    kpiCredCard.addEventListener('click', () => switchTab('credentials'));
+}
+
 document.getElementById('room-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     const payload = {
@@ -1628,6 +1754,8 @@ document.getElementById('room-form').addEventListener('submit', async (event) =>
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
+        if (addRoomModal) addRoomModal.classList.remove('show');
+        if (currentTab !== 'monitor') switchTab('monitor');
         setAlert('新增监控成功 🎉');
         document.getElementById('room-form').reset();
         await refreshAll();
@@ -1676,10 +1804,10 @@ playerModal.addEventListener('click', (e) => {
     }
 });
 
-// 标签页切换
-document.querySelectorAll('.tab').forEach(tab => {
-    tab.addEventListener('click', () => {
-        switchTab(tab.dataset.tab);
+// 侧边栏导航切换
+document.querySelectorAll('.nav-item').forEach(item => {
+    item.addEventListener('click', () => {
+        switchTab(item.dataset.tab);
     });
 });
 
@@ -2017,7 +2145,7 @@ async function bootstrapDashboard() {
 bootstrapDashboard();
 setInterval(() => {
     if (authRequired) return;
-    if (currentTab === 'monitor') {
+    if (['monitor', 'credentials', 'settings'].includes(currentTab)) {
         refreshAll();
     } else if (currentTab === 'recordings' && nasEnabled) {
         loadRecordings();

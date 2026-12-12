@@ -340,6 +340,63 @@ async def get_kuaishou_stream_data(url: str, proxy_addr: OptionalStr = None, coo
     }
     if cookies:
         headers['Cookie'] = cookies
+
+    # 优先通过轻量 JSON 接口探测开播状态与主播名，未开播时完全绕开高风控 SSR HTML 页面
+    if '/u/' in url:
+        principal_id = url.split('/u/', 1)[1].split('?', 1)[0].strip().strip('/')
+        if principal_id:
+            try:
+                profile_api = (
+                    f'https://live.kuaishou.com/live_api/profile/public'
+                    f'?principalId={urllib.parse.quote(principal_id)}'
+                )
+                profile_raw = await async_req(url=profile_api, proxy_addr=proxy_addr, headers=headers)
+                profile_json = json.loads(profile_raw) if profile_raw else {}
+                data = profile_json.get('data') if isinstance(profile_json, dict) else None
+                if isinstance(data, dict) and data.get('result') == 1:
+                    live_obj = data.get('live') if isinstance(data.get('live'), dict) else {}
+                    live_author = live_obj.get('author') if isinstance(live_obj.get('author'), dict) else {}
+                    anchor_name = (live_author.get('name') or '').strip()
+                    if not anchor_name:
+                        for item in (data.get('list') or []):
+                            if isinstance(item, dict):
+                                cand = ((item.get('author') or {}).get('name') or '').strip()
+                                if cand:
+                                    anchor_name = cand
+                                    break
+                    if not anchor_name:
+                        anchor_name = principal_id
+                    is_living = bool(live_obj.get('living') or live_author.get('living'))
+                    if not is_living:
+                        return {
+                            "type": 2,
+                            "anchor_name": anchor_name,
+                            "is_live": False,
+                        }
+                    # 开播时若 profile 接口已直接返回可用 playUrls 则直接使用，否则继续拉取直播页
+                    live_play_urls = live_obj.get('playUrls')
+                    if isinstance(live_play_urls, dict) and isinstance(live_play_urls.get('h264'), dict):
+                        reps = (live_play_urls['h264'].get('adaptationSet') or {}).get('representation')
+                        if reps:
+                            return {
+                                "type": 2,
+                                "anchor_name": anchor_name,
+                                "is_live": True,
+                                "flv_url_list": reps,
+                            }
+                    elif isinstance(live_play_urls, list) and live_play_urls:
+                        first_set = live_play_urls[0] if isinstance(live_play_urls[0], dict) else {}
+                        reps = (first_set.get('adaptationSet') or {}).get('representation')
+                        if reps:
+                            return {
+                                "type": 2,
+                                "anchor_name": anchor_name,
+                                "is_live": True,
+                                "flv_url_list": reps,
+                            }
+            except Exception as e:
+                logger.debug(f"快手 profile/public 轻量探测回退至页面解析 ({url}): {e}")
+
     try:
         html_str = await async_req(url=url, proxy_addr=proxy_addr, headers=headers)
     except Exception as e:
@@ -348,16 +405,26 @@ async def get_kuaishou_stream_data(url: str, proxy_addr: OptionalStr = None, coo
 
     try:
         json_str = re.search('<script>window.__INITIAL_STATE__=(.*?);\\(function\\(\\)\\{var s;', html_str).group(1)
-        play_list = re.findall('(\\{"liveStream".*?),"gameInfo', json_str)[0] + "}"
-        play_list = json.loads(play_list)
+        play_list = None
+        try:
+            initial_state = json.loads(json_str)
+            lr_list = ((initial_state.get('liveroom') or {}).get('playList') or [])
+            if isinstance(lr_list, list) and lr_list and isinstance(lr_list[0], dict):
+                play_list = lr_list[0]
+        except Exception:
+            play_list = None
+        if play_list is None:
+            play_list = re.findall('(\\{"liveStream".*?),"gameInfo', json_str)[0] + "}"
+            play_list = json.loads(play_list)
     except (AttributeError, IndexError, json.JSONDecodeError) as e:
         print(f"Failed to parse JSON data from {url}. Error: {e}")
         return {"type": 1, "is_live": False}
 
     result = {"type": 2, "is_live": False}
 
-    if 'errorType' in play_list or 'liveStream' not in play_list:
-        error_msg = play_list['errorType']['title'] + play_list['errorType']['content']
+    if play_list.get('errorType') or 'liveStream' not in play_list:
+        err_obj = play_list.get('errorType') or {}
+        error_msg = f"{err_obj.get('title', '')} {err_obj.get('content', '')}".strip() or "未知错误"
         print(f"Failed URL: {url} Error message: {error_msg}")
         return result
 
@@ -365,7 +432,7 @@ async def get_kuaishou_stream_data(url: str, proxy_addr: OptionalStr = None, coo
         print("IP banned. Please change device or network.")
         return result
 
-    anchor_name = play_list['author'].get('name', '')
+    anchor_name = (play_list.get('author') or {}).get('name', '')
     result.update({"anchor_name": anchor_name})
 
     if play_list['liveStream'].get("playUrls"):

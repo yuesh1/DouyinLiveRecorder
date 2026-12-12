@@ -2,323 +2,491 @@
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <title>DouyinLiveRecorder 控制台</title>
+    <title>DouyinLiveRecorder · 直播录制控制台</title>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="stylesheet" href="/tokens.css">
     <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-<header>
-    <div>
-        <div>
-            DouyinLiveRecorder 控制台
-            <span id="runtime-status">加载中...</span>
-            <span id="disk-warning-badge" class="pill" style="display:none;background:rgba(248,113,113,0.2);color:var(--danger);margin-left:8px;">磁盘空间不足，已暂停新录</span>
+<div class="app-shell">
+    <!-- 左侧导航栏 -->
+    <aside class="app-sidebar" aria-label="主导航">
+        <div class="sidebar-brand">
+            <div class="brand-logo" aria-hidden="true">
+                <span class="brand-dot"></span>
+            </div>
+            <div class="brand-meta">
+                <div class="brand-title">LiveRecorder</div>
+                <div class="brand-sub">无人值守录播控制台</div>
+            </div>
         </div>
-        <div id="disk-meter" class="disk-meter">
-            <div class="disk-bar"><div id="disk-bar-fill" class="disk-bar-fill"></div></div>
-            <span id="disk-meter-text"></span>
-        </div>
-    </div>
-    <div style="display:flex;gap:8px;align-items:center;">
-        <button id="refresh-button" style="width:auto;padding:8px 16px;">立即刷新</button>
-        <button id="logout-button" style="display:none;width:auto;padding:8px 14px;background:var(--muted);">退出登录</button>
-    </div>
-</header>
-<main>
-    <!-- 标签页导航 -->
-    <div class="tabs">
-        <button class="tab active" data-tab="monitor">实时监控</button>
-        <button class="tab" data-tab="recordings">录制历史</button>
-        <button class="tab" data-tab="logs">运行日志</button>
-    </div>
 
-    <!-- 实时监控标签页 -->
-    <div id="tab-monitor" class="tab-content active">
-    <section>
-        <h2>实时监控</h2>
-        <div id="live-container">
-            <p>正在加载...</p>
-        </div>
-    </section>
-    <div class="grid">
-        <section>
-            <div class="section-header">
-                <h2>监控列表</h2>
-                <button id="open-import-btn" class="btn-small" style="background:#0284c7;color:white;margin-right:0;">＋ 批量导入</button>
-            </div>
-            <div class="toolbar">
-                <input id="room-search" type="search" class="filter-input" placeholder="搜索主播、平台或链接...">
-                <select id="room-platform-filter" class="filter-select">
-                    <option value="all">全部平台</option>
-                </select>
-                <select id="room-status-filter" class="filter-select">
-                    <option value="all">全部状态</option>
-                    <option value="recording">正在录制</option>
-                    <option value="active">监控中</option>
-                    <option value="paused">已暂停</option>
-                    <option value="error">检测异常</option>
-                </select>
-                <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:0.85rem;color:var(--muted);">
-                    <input id="room-group-by-platform" type="checkbox" class="checkbox" style="margin-right:0;" checked> 按平台分组
-                </label>
-                <button id="toggle-select-btn" class="btn-small">批量操作</button>
-                <button id="select-all-btn" class="btn-small" style="display:none;">全选</button>
-                <button id="batch-pause-btn" class="btn-small btn-toggle" style="display:none;">批量暂停</button>
-                <button id="batch-resume-btn" class="btn-small btn-play" style="display:none;">批量恢复</button>
-                <button id="batch-delete-btn" class="btn-small btn-delete" style="display:none;">批量删除</button>
-                <span id="selected-count" style="color:var(--muted);font-size:0.9rem;"></span>
-            </div>
-            <div id="rooms-container">
-                <p>正在加载...</p>
-            </div>
-        </section>
-        <section>
-            <h2>新增监控</h2>
-            <div id="form-alert"></div>
-            <form id="room-form">
-                <div>
-                    <label for="room-url">直播间地址</label>
-                    <input id="room-url" type="url" placeholder="https://live.douyin.com/xxxx" required>
-                </div>
-                <div>
-                    <label for="room-anchor">主播昵称</label>
-                    <input id="room-anchor" type="text" placeholder="可选，默认使用链接昵称">
-                </div>
-                <div>
-                    <label for="room-quality">录制画质</label>
-                    <select id="room-quality">
-                        <option value="原画">原画</option>
-                        <option value="蓝光">蓝光</option>
-                        <option value="超清">超清</option>
-                        <option value="高清">高清</option>
-                        <option value="标清">标清</option>
-                        <option value="流畅">流畅</option>
-                    </select>
-                </div>
-                <button type="submit">添加直播间</button>
-            </form>
-        </section>
-    </div>
-    <section id="cred-health-section" hidden>
-        <div class="section-header">
-            <h2>Cookie 健康状态与热更新</h2>
-            <div class="cred-header-actions">
-                <button type="button" id="open-qr-cred-btn" class="btn-small" style="background:#0ea5e9;color:white;margin-right:0;">📱 扫码获取 Cookie</button>
-                <button type="button" id="open-cred-btn" class="btn-small" style="background:#8b5cf6;color:white;margin-right:0;">手动更新 / 添加 Cookie</button>
-            </div>
-        </div>
-        <div id="cred-section-alert" role="status"></div>
-        <div id="cred-health-container" class="table-scroll"></div>
-    </section>
-    <section id="basic-settings-section">
-        <div class="section-header">
-            <h2>常用录制与推送设置</h2>
-            <button type="button" id="test-push-btn" class="btn-small" style="background:#10b981;color:white;margin-right:0;">🔔 测试推送通知</button>
-        </div>
-        <div id="basic-settings-alert" role="status"></div>
-        <form id="basic-settings-form">
-            <div class="settings-grid">
-                <div>
-                    <label for="bs-delay">循环检测间隔（秒）</label>
-                    <input id="bs-delay" type="number" min="10" max="86400" step="1" required>
-                </div>
-                <div>
-                    <label for="bs-quality">默认录制画质</label>
-                    <select id="bs-quality">
-                        <option value="原画">原画</option>
-                        <option value="蓝光">蓝光</option>
-                        <option value="超清">超清</option>
-                        <option value="高清">高清</option>
-                        <option value="标清">标清</option>
-                        <option value="流畅">流畅</option>
-                    </select>
-                </div>
-                <div>
-                    <label for="bs-format">视频保存格式</label>
-                    <select id="bs-format">
-                        <option value="ts">TS（推荐防损坏）</option>
-                        <option value="mp4">MP4</option>
-                        <option value="mkv">MKV</option>
-                        <option value="flv">FLV</option>
-                        <option value="mp3音频">MP3 音频</option>
-                        <option value="m4a音频">M4A 音频</option>
-                    </select>
-                </div>
-                <div>
-                    <label for="bs-split-seconds">分段时长（秒）</label>
-                    <input id="bs-split-seconds" type="number" min="60" max="43200" step="60" required>
-                </div>
-                <div>
-                    <label for="bs-disk-limit">磁盘剩余阈值（GB）</label>
-                    <input id="bs-disk-limit" type="number" min="0.5" max="1000" step="0.5" required>
-                </div>
-                <div>
-                    <label for="bs-max-threads">网络并发线程数</label>
-                    <input id="bs-max-threads" type="number" min="1" max="20" step="1" required>
-                </div>
-                <div style="grid-column: span 2;">
-                    <label for="bs-push-channels">推送渠道（可选：server酱|微信|钉钉|tg|邮箱|bark|ntfy|pushplus，可逗号分隔）</label>
-                    <input id="bs-push-channels" type="text" placeholder="留空表示关闭推送，例如：server酱">
-                </div>
-                <div style="grid-column: span 2;">
-                    <label for="bs-serverchan-key">Server酱 SendKey（自动支持最新 Max <code>scx-...</code> / SC3 / Turbo）<span id="bs-serverchan-status" class="muted" style="margin-left:6px;"></span></label>
-                    <input id="bs-serverchan-key" type="password" autocomplete="new-password" placeholder="粘贴 scx-<uid>-...（已配置时留空保存将保留原密钥）">
-                </div>
-            </div>
-            <div class="checkbox-row">
-                <label><input id="bs-split-enabled" type="checkbox" class="checkbox"> 开启分段录制</label>
-                <label><input id="bs-convert-mp4" type="checkbox" class="checkbox"> 录完自动转 MP4</label>
-                <label><input id="bs-push-start" type="checkbox" class="checkbox"> 开播推送</label>
-                <label><input id="bs-push-end" type="checkbox" class="checkbox"> 关播推送</label>
-                <label><input id="bs-notify-only" type="checkbox" class="checkbox"> 仅推送不录制</label>
-            </div>
-            <div class="toolbar" style="margin-bottom:0;">
-                <button type="submit" id="bs-save-btn" class="btn-small">保存设置（热生效）</button>
-                <span class="muted">修改将在 3 秒内自动生效，无需重启容器。</span>
-            </div>
-        </form>
-    </section>
-    <section id="nas-settings-section" hidden>
-        <h2>fnOS 归档设置</h2>
-        <p>fnOS 同步根目录：<strong id="nas-sync-path"></strong></p>
-        <p id="nas-sync-mode" class="muted"></p>
-        <div id="nas-settings-alert" role="status"></div>
-        <form id="nas-settings-form">
-            <div><label for="nas-output-folder">归档子文件夹（留空使用同步根目录）</label>
-                <input id="nas-output-folder" type="text" placeholder="可选，单层文件夹名称"></div>
-            <div><label for="nas-wechat-url">视频号服务地址</label>
-                <input id="nas-wechat-url" type="url" placeholder="可选，例如 http://wx:5000"></div>
-            <div><label for="nas-wechat-poll">视频号检测间隔（秒）</label>
-                <input id="nas-wechat-poll" type="number" min="5" max="3600" step="1" required></div>
-            <div class="toolbar">
-                <button type="submit" id="nas-save">保存设置</button>
-                <button type="button" id="nas-apply" disabled>应用设置</button>
-            </div>
-            <p id="nas-settings-status" class="muted"></p>
-        </form>
-    </section>
-    <section id="wx-section" hidden>
-        <h2>微信视频号</h2>
-        <div id="wx-alert" role="status"></div>
-        <form id="wx-form" class="toolbar">
-            <div>
-                <label for="wx-account">视频号账号</label>
-                <input id="wx-account" type="text" placeholder="例如 wxid@finder" required>
-            </div>
-            <div>
-                <label for="wx-anchor">主播昵称</label>
-                <input id="wx-anchor" type="text" placeholder="可选，默认使用账号">
-            </div>
-            <button type="submit" class="btn-small">添加视频号</button>
-        </form>
-        <div id="wx-rooms-container" class="table-scroll"></div>
-    </section>
-    <section class="config-section" id="config-section">
-        <h2>配置概览</h2>
-        <div id="config-container">
-            <p>正在加载配置...</p>
-        </div>
-    </section>
-    </div>
+        <nav class="sidebar-nav" role="tablist">
+            <button type="button" class="nav-item active" data-tab="monitor">
+                <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.5" y="3.5" width="15" height="10.5" rx="2"/><path d="M7 17h6M10 14v3"/></svg>
+                <span class="nav-label">监控总览</span>
+                <span id="nav-badge-rooms" class="nav-badge" hidden>0</span>
+            </button>
+            <button type="button" class="nav-item" data-tab="recordings">
+                <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.5" y="4" width="15" height="12" rx="2"/><path d="M8.5 7.5l4.5 2.5-4.5 2.5V7.5z" fill="currentColor" stroke="none"/></svg>
+                <span class="nav-label">录播库</span>
+                <span id="nav-badge-rec" class="nav-badge" hidden>0</span>
+            </button>
+            <button type="button" class="nav-item" data-tab="credentials">
+                <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7.5" cy="10" r="3.5"/><path d="M11 10h6.5M14.5 10v2.5M17 10v2"/></svg>
+                <span class="nav-label">Cookie 与账号</span>
+                <span id="nav-badge-cred" class="nav-badge nav-badge-warn" hidden>0</span>
+            </button>
+            <button type="button" class="nav-item" data-tab="settings">
+                <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="2.7"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4"/></svg>
+                <span class="nav-label">系统与推送设置</span>
+            </button>
+            <button type="button" class="nav-item" data-tab="logs">
+                <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.5" y="3.5" width="15" height="13" rx="2"/><path d="M6 8l2.5 2L6 12M10.5 12h3.5"/></svg>
+                <span class="nav-label">运行日志</span>
+            </button>
+        </nav>
 
-    <!-- 录制历史标签页 -->
-    <div id="tab-recordings" class="tab-content">
-        <div id="recordings-stats" class="stats-grid"></div>
-        <section>
-            <h2>录制历史</h2>
-            <div id="recordings-alert" role="status"></div>
-            <div class="toolbar">
-                <input id="rec-search" type="search" class="filter-input" placeholder="搜索主播 / 平台 / 文件名...">
-                <select id="rec-ext-filter" class="filter-select">
-                    <option value="all">全部格式</option>
-                    <option value="mp4">MP4</option>
-                    <option value="ts">TS</option>
-                    <option value="flv">FLV</option>
-                    <option value="mkv">MKV</option>
-                    <option value="audio">音频 (M4A/MP3)</option>
-                </select>
-                <select id="rec-page-size" class="filter-select">
-                    <option value="20">每页 20 条</option>
-                    <option value="50">每页 50 条</option>
-                    <option value="100">每页 100 条</option>
-                </select>
-                <span id="recordings-count" style="color:var(--muted);font-size:0.9rem;"></span>
-                <span id="nas-summary" class="muted" role="status"></span>
+        <div class="sidebar-footer">
+            <div class="sidebar-status-card">
+                <div class="sidebar-status-row">
+                    <span class="status-pulse" id="status-pulse"></span>
+                    <span id="runtime-status" class="runtime-status-text">加载中...</span>
+                </div>
+                <div id="disk-meter" class="disk-meter">
+                    <div class="disk-bar"><div id="disk-bar-fill" class="disk-bar-fill"></div></div>
+                    <span id="disk-meter-text"></span>
+                </div>
             </div>
-            <div id="recordings-container" class="table-scroll">
-                <p>正在加载...</p>
-            </div>
-            <div id="recordings-pagination" class="pagination" style="display:none;"></div>
-        </section>
+            <button type="button" id="logout-btn" class="btn-ghost btn-logout" style="display:none;">退出登录</button>
+        </div>
+    </aside>
 
-        <section id="retention-section" style="margin-top:18px;">
-            <div class="section-header">
-                <h2>自动保留与空间清理策略</h2>
-                <span class="muted">默认关闭；始终保护近 10 分钟内写入的视频文件</span>
+    <!-- 主工作区 -->
+    <div class="app-main">
+        <!-- 顶部页面标题栏 -->
+        <header class="topbar">
+            <div class="topbar-left">
+                <h1 id="page-title" class="page-title">监控总览</h1>
+                <span id="page-subtitle" class="page-subtitle">实时查看开播录制状态，按平台分组管理全部监控房间</span>
             </div>
-            <div id="retention-alert" role="status"></div>
-            <form id="retention-form">
-                <div class="settings-grid">
-                    <div>
-                        <label for="ret-max-days">保留天数（0 表示不限）</label>
-                        <input id="ret-max-days" type="number" min="0" max="3650" step="1" value="0">
+            <div class="topbar-actions">
+                <button type="button" id="topbar-add-room-btn" class="btn-primary">＋ 添加直播间</button>
+                <button type="button" id="open-import-btn" class="btn-ghost">批量导入</button>
+            </div>
+        </header>
+
+        <main class="workspace">
+            <!-- ==================== 视图 1：监控总览 ==================== -->
+            <div id="tab-monitor" class="tab-content active">
+                <!-- KPI 概览条 -->
+                <div class="kpi-grid" aria-label="系统状态概览">
+                    <div class="kpi-card">
+                        <div class="kpi-label">正在录制</div>
+                        <div id="kpi-live-count" class="kpi-value">0</div>
+                        <div id="kpi-live-sub" class="kpi-sub">当前暂无直播写入</div>
                     </div>
-                    <div>
-                        <label for="ret-max-gb">录播目录上限 GB（0 表示不限）</label>
-                        <input id="ret-max-gb" type="number" min="0" max="100000" step="1" value="0">
+                    <div class="kpi-card">
+                        <div class="kpi-label">监控直播间</div>
+                        <div id="kpi-rooms-count" class="kpi-value">0</div>
+                        <div id="kpi-rooms-sub" class="kpi-sub">按平台串行错峰监测</div>
                     </div>
-                    <div>
-                        <label for="ret-interval">后台检查间隔（分钟）</label>
-                        <input id="ret-interval" type="number" min="5" max="1440" step="5" value="30">
+                    <div class="kpi-card kpi-clickable" id="kpi-cred-card" title="点击进入 Cookie 与账号管理">
+                        <div class="kpi-label">账号 / Cookie 健康</div>
+                        <div id="kpi-cred-status" class="kpi-value">—</div>
+                        <div id="kpi-cred-sub" class="kpi-sub">点击查看与扫码更新</div>
+                    </div>
+                    <div class="kpi-card">
+                        <div class="kpi-label">磁盘可用空间</div>
+                        <div id="kpi-disk-free" class="kpi-value">—</div>
+                        <div id="kpi-disk-sub" class="kpi-sub">存储空间监控中</div>
                     </div>
                 </div>
-                <div class="checkbox-row">
-                    <label><input id="ret-enabled" type="checkbox" class="checkbox"> 启用定时自动清理最旧录播</label>
-                </div>
-                <div class="toolbar" style="margin-bottom:0;">
-                    <button type="submit" id="ret-save-btn" class="btn-small">保存策略</button>
-                    <button type="button" id="ret-preview-btn" class="btn-small" style="background:#0284c7;color:white;">👁 预览将清理文件</button>
-                    <button type="button" id="ret-run-btn" class="btn-small btn-delete">🧹 立即执行清理</button>
-                </div>
-            </form>
-            <div id="retention-preview-box" class="retention-preview" style="display:none;"></div>
-        </section>
-    </div>
 
-    <!-- 运行日志标签页 -->
-    <div id="tab-logs" class="tab-content">
-        <section>
-            <div class="section-header">
-                <h2>运行日志</h2>
-                <span id="logs-meta" class="muted"></span>
+                <!-- 实时录制中 -->
+                <section class="panel">
+                    <div class="panel-header">
+                        <div>
+                            <h2>正在录制</h2>
+                            <p class="panel-desc">正在写入磁盘的直播流会在此处实时显示码率、时长与输出文件</p>
+                        </div>
+                    </div>
+                    <div id="live-container">
+                        <p class="muted">正在加载...</p>
+                    </div>
+                </section>
+
+                <!-- 监控列表（全宽按平台分组） -->
+                <section class="panel">
+                    <div class="panel-header">
+                        <div>
+                            <h2>监控直播间</h2>
+                            <p class="panel-desc">同平台自动串行错峰检测；支持按平台分组、按状态筛选与批量操作</p>
+                        </div>
+                        <div class="panel-header-actions">
+                            <span id="selected-count" class="muted"></span>
+                            <button type="button" id="toggle-select-btn" class="btn-ghost btn-sm">批量操作</button>
+                            <button type="button" id="select-all-btn" class="btn-ghost btn-sm" style="display:none;">全选</button>
+                            <button type="button" id="batch-pause-btn" class="btn-warning btn-sm" style="display:none;">批量暂停</button>
+                            <button type="button" id="batch-resume-btn" class="btn-success btn-sm" style="display:none;">批量恢复</button>
+                            <button type="button" id="batch-delete-btn" class="btn-danger btn-sm" style="display:none;">批量删除</button>
+                        </div>
+                    </div>
+
+                    <div id="form-alert"></div>
+
+                    <div class="filter-bar">
+                        <input id="room-search" type="search" class="filter-input" placeholder="搜索主播、平台或链接...">
+                        <select id="room-platform-filter" class="filter-select">
+                            <option value="all">全部平台</option>
+                        </select>
+                        <select id="room-status-filter" class="filter-select">
+                            <option value="all">全部状态</option>
+                            <option value="recording">正在录制</option>
+                            <option value="active">监控中</option>
+                            <option value="paused">已暂停</option>
+                            <option value="error">检测异常</option>
+                        </select>
+                        <label class="toggle-chip">
+                            <input id="room-group-by-platform" type="checkbox" class="checkbox" checked>
+                            <span>按平台分组</span>
+                        </label>
+                    </div>
+
+                    <div id="rooms-container">
+                        <p class="muted">正在加载...</p>
+                    </div>
+                </section>
+
+                <!-- 微信视频号（NAS 聚合模式下显示） -->
+                <section id="wx-section" class="panel" hidden>
+                    <div class="panel-header">
+                        <div>
+                            <h2>微信视频号监控</h2>
+                            <p class="panel-desc">通过视频号下载器按 @finder 账号轮询开播并自动归档至 NAS</p>
+                        </div>
+                    </div>
+                    <div id="wx-alert" role="status"></div>
+                    <form id="wx-form" class="inline-form">
+                        <div class="field">
+                            <label for="wx-account">视频号账号</label>
+                            <input id="wx-account" type="text" placeholder="例如 v2_xxxx@finder" required>
+                        </div>
+                        <div class="field">
+                            <label for="wx-anchor">主播昵称（可选）</label>
+                            <input id="wx-anchor" type="text" placeholder="默认使用账号名">
+                        </div>
+                        <button type="submit" class="btn-primary btn-sm" style="align-self:flex-end;">添加视频号</button>
+                    </form>
+                    <div id="wx-rooms-container" class="table-scroll" style="margin-top:14px;"></div>
+                </section>
             </div>
-            <div class="toolbar">
-                <select id="log-file-select" class="filter-select">
-                    <option value="streamget">运行与错误日志 (streamget.log)</option>
-                    <option value="playurl">开播与流地址日志 (PlayURL.log)</option>
-                </select>
-                <select id="log-level-select" class="filter-select">
-                    <option value="ALL">全部级别</option>
-                    <option value="ERROR">仅 ERROR</option>
-                    <option value="WARNING">仅 WARNING</option>
-                    <option value="INFO">仅 INFO</option>
-                    <option value="DEBUG">仅 DEBUG</option>
-                </select>
-                <input id="log-keyword" type="search" class="filter-input" placeholder="关键词筛选...">
-                <select id="log-lines-select" class="filter-select">
-                    <option value="100">最近 100 行</option>
-                    <option value="200" selected>最近 200 行</option>
-                    <option value="500">最近 500 行</option>
-                </select>
-                <button id="refresh-logs-btn" class="btn-small">刷新日志</button>
-                <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
-                    <input id="log-autofollow" type="checkbox" class="checkbox" checked> 自动跟随(5s)
-                </label>
+
+            <!-- ==================== 视图 2：录播库 ==================== -->
+            <div id="tab-recordings" class="tab-content">
+                <div id="recordings-stats" class="stats-strip" style="display:none;"></div>
+
+                <section class="panel">
+                    <div class="panel-header">
+                        <div>
+                            <h2>已录制视频</h2>
+                            <p class="panel-desc">支持在线浏览器直接播放（含 TS/FLV/MKV 无损转封装）与原文件下载</p>
+                        </div>
+                        <div class="panel-header-actions">
+                            <button type="button" id="refresh-recordings-btn" class="btn-ghost btn-sm">🔄 刷新列表</button>
+                            <button type="button" id="rec-toggle-select-btn" class="btn-ghost btn-sm">批量删除</button>
+                            <button type="button" id="rec-delete-selected-btn" class="btn-danger btn-sm" style="display:none;">删除选中</button>
+                        </div>
+                    </div>
+                    <div id="recordings-alert" role="status"></div>
+                    <div class="filter-bar">
+                        <input id="rec-search" type="search" class="filter-input" placeholder="按主播、平台或文件名搜索...">
+                        <select id="rec-ext-filter" class="filter-select">
+                            <option value="all">全部格式</option>
+                            <option value="mp4">MP4</option>
+                            <option value="ts">TS</option>
+                            <option value="flv">FLV</option>
+                            <option value="mkv">MKV</option>
+                            <option value="audio">音频 (M4A/MP3)</option>
+                        </select>
+                        <select id="rec-page-size" class="filter-select">
+                            <option value="20" selected>每页 20 条</option>
+                            <option value="50">每页 50 条</option>
+                            <option value="100">每页 100 条</option>
+                        </select>
+                        <span id="recordings-count" class="muted"></span>
+                        <span id="nas-summary" class="muted" role="status"></span>
+                    </div>
+                    <div id="recordings-container" class="table-scroll">
+                        <p class="muted">正在加载...</p>
+                    </div>
+                    <div id="recordings-pagination" class="pagination" style="display:none;"></div>
+                </section>
+
+                <section id="retention-section" class="panel">
+                    <div class="panel-header">
+                        <div>
+                            <h2>自动保留与空间清理策略</h2>
+                            <p class="panel-desc">默认关闭；执行清理时始终保护近 10 分钟内写入的视频文件，建议先预览再执行</p>
+                        </div>
+                    </div>
+                    <div id="retention-alert" role="status"></div>
+                    <form id="retention-form">
+                        <div class="settings-grid">
+                            <div class="field">
+                                <label for="ret-max-days">保留天数（0 表示不限）</label>
+                                <input id="ret-max-days" type="number" min="0" max="3650" step="1" value="0">
+                            </div>
+                            <div class="field">
+                                <label for="ret-max-gb">录播目录上限 GB（0 表示不限）</label>
+                                <input id="ret-max-gb" type="number" min="0" max="100000" step="1" value="0">
+                            </div>
+                            <div class="field">
+                                <label for="ret-interval">后台检查间隔（分钟）</label>
+                                <input id="ret-interval" type="number" min="5" max="1440" step="5" value="30">
+                            </div>
+                        </div>
+                        <div class="checkbox-row">
+                            <label><input id="ret-enabled" type="checkbox" class="checkbox"> 启用定时自动清理最旧录播</label>
+                        </div>
+                        <div class="form-actions">
+                            <button type="submit" id="ret-save-btn" class="btn-primary btn-sm">保存策略</button>
+                            <button type="button" id="ret-preview-btn" class="btn-ghost btn-sm">👁 预览将清理文件</button>
+                            <button type="button" id="ret-run-btn" class="btn-danger btn-sm">🧹 立即执行清理</button>
+                        </div>
+                    </form>
+                    <div id="retention-preview-box" class="retention-preview" style="display:none;"></div>
+                </section>
             </div>
-            <pre id="logs-output" class="log-viewer">正在加载日志...</pre>
-        </section>
+
+            <!-- ==================== 视图 3：Cookie 与账号 ==================== -->
+            <div id="tab-credentials" class="tab-content">
+                <section id="cred-health-section" class="panel">
+                    <div class="panel-header">
+                        <div>
+                            <h2>平台 Cookie 健康状态与热更新</h2>
+                            <p class="panel-desc">支持抖音 / 快手 / B站网页一键扫码自动获取完整 Cookie，修改后即时热生效，页面绝不回显明文</p>
+                        </div>
+                        <div class="cred-header-actions">
+                            <button type="button" id="open-qr-cred-btn" class="btn-primary btn-sm">📱 扫码获取 Cookie</button>
+                            <button type="button" id="open-cred-btn" class="btn-ghost btn-sm">手动更新 / 添加</button>
+                        </div>
+                    </div>
+                    <div id="cred-section-alert" role="status"></div>
+                    <div id="cred-health-container" class="table-scroll">
+                        <p class="muted">正在加载...</p>
+                    </div>
+                </section>
+
+                <section class="panel info-card">
+                    <div class="panel-header">
+                        <div>
+                            <h2>防风控与小号使用建议</h2>
+                            <p class="panel-desc">降低平台滑块与限流概率的推荐实践</p>
+                        </div>
+                    </div>
+                    <ul class="tips-list">
+                        <li><strong>独立小号优先</strong>：抖音、快手、微信视频号均建议使用可承受停用的独立小号登录。</li>
+                        <li><strong>快手轻量防限流</strong>：系统已启用快手轻量接口优先探测 + 同平台 10~14 秒串行错峰 + 失败指数退避，建议循环检测间隔保持在 180 秒以上。</li>
+                        <li><strong>代理池扩展预留</strong>：后续需要接入多出口代理池时，可直接配置环境变量 <code>PROXY_POOL_URLS</code> 或自定义插件 <code>PROXY_PROVIDER_PLUGIN</code>（详见 <code>plugins/proxy/README.md</code>）。</li>
+                    </ul>
+                </section>
+            </div>
+
+            <!-- ==================== 视图 4：系统与推送设置 ==================== -->
+            <div id="tab-settings" class="tab-content">
+                <section id="basic-settings-section" class="panel">
+                    <div class="panel-header">
+                        <div>
+                            <h2>常用录制与推送设置</h2>
+                            <p class="panel-desc">修改后将在 3 秒内热生效，无需重启容器；Server酱 SendKey 支持最新 Max (<code>scx-...</code>) / SC3 / Turbo</p>
+                        </div>
+                        <div class="panel-header-actions">
+                            <button type="button" id="test-push-btn" class="btn-success btn-sm">🔔 测试推送通知</button>
+                        </div>
+                    </div>
+                    <div id="basic-settings-alert" role="status"></div>
+                    <form id="basic-settings-form">
+                        <div class="settings-grid">
+                            <div class="field">
+                                <label for="bs-delay">循环检测间隔（秒）</label>
+                                <input id="bs-delay" type="number" min="10" max="86400" step="1" required>
+                            </div>
+                            <div class="field">
+                                <label for="bs-quality">默认录制画质</label>
+                                <select id="bs-quality">
+                                    <option value="原画">原画</option>
+                                    <option value="蓝光">蓝光</option>
+                                    <option value="超清">超清</option>
+                                    <option value="高清">高清</option>
+                                    <option value="标清">标清</option>
+                                    <option value="流畅">流畅</option>
+                                </select>
+                            </div>
+                            <div class="field">
+                                <label for="bs-format">视频保存格式</label>
+                                <select id="bs-format">
+                                    <option value="ts">TS（推荐防损坏）</option>
+                                    <option value="mp4">MP4</option>
+                                    <option value="mkv">MKV</option>
+                                    <option value="flv">FLV</option>
+                                    <option value="mp3音频">MP3 音频</option>
+                                    <option value="m4a音频">M4A 音频</option>
+                                </select>
+                            </div>
+                            <div class="field">
+                                <label for="bs-split-seconds">分段时长（秒）</label>
+                                <input id="bs-split-seconds" type="number" min="60" max="43200" step="60" required>
+                            </div>
+                            <div class="field">
+                                <label for="bs-disk-limit">磁盘剩余阈值（GB）</label>
+                                <input id="bs-disk-limit" type="number" min="0.5" max="1000" step="0.5" required>
+                            </div>
+                            <div class="field">
+                                <label for="bs-max-threads">网络并发线程数</label>
+                                <input id="bs-max-threads" type="number" min="1" max="20" step="1" required>
+                            </div>
+                            <div class="field field-span-2">
+                                <label for="bs-push-channels">推送渠道（可选：server酱|微信|钉钉|tg|邮箱|bark|ntfy|pushplus）</label>
+                                <input id="bs-push-channels" type="text" placeholder="留空表示关闭推送，例如：server酱">
+                            </div>
+                            <div class="field field-span-2">
+                                <label for="bs-serverchan-key">Server酱 SendKey（自动支持 Max <code>scx-...</code> / SC3 / Turbo）<span id="bs-serverchan-status" class="muted" style="margin-left:6px;"></span></label>
+                                <input id="bs-serverchan-key" type="password" autocomplete="new-password" placeholder="粘贴 scx-<uid>-...（已配置时留空保存将保留原密钥）">
+                            </div>
+                        </div>
+                        <div class="checkbox-row">
+                            <label><input id="bs-split-enabled" type="checkbox" class="checkbox"> 开启分段录制</label>
+                            <label><input id="bs-convert-mp4" type="checkbox" class="checkbox"> 录完自动转 MP4</label>
+                            <label><input id="bs-push-start" type="checkbox" class="checkbox"> 开播推送</label>
+                            <label><input id="bs-push-end" type="checkbox" class="checkbox"> 关播推送</label>
+                            <label><input id="bs-notify-only" type="checkbox" class="checkbox"> 仅推送不录制</label>
+                        </div>
+                        <div class="form-actions">
+                            <button type="submit" id="bs-save-btn" class="btn-primary btn-sm">保存设置（热生效）</button>
+                            <span class="muted">保存后立即写入配置并在 3 秒内自动热生效</span>
+                        </div>
+                    </form>
+                </section>
+
+                <section id="nas-settings-section" class="panel" hidden>
+                    <div class="panel-header">
+                        <div>
+                            <h2>fnOS 归档与视频号节点设置</h2>
+                            <p class="panel-desc">同步根目录：<strong id="nas-sync-path" class="mono"></strong> · <span id="nas-sync-mode"></span></p>
+                        </div>
+                    </div>
+                    <div id="nas-settings-alert" role="status"></div>
+                    <form id="nas-settings-form">
+                        <div class="settings-grid">
+                            <div class="field">
+                                <label for="nas-output-folder">归档子文件夹（留空使用根目录）</label>
+                                <input id="nas-output-folder" type="text" placeholder="可选，单层文件夹名称">
+                            </div>
+                            <div class="field">
+                                <label for="nas-wechat-url">视频号服务地址</label>
+                                <input id="nas-wechat-url" type="url" placeholder="可选，例如 http://wx-channels:2022">
+                            </div>
+                            <div class="field">
+                                <label for="nas-wechat-poll">视频号检测间隔（秒）</label>
+                                <input id="nas-wechat-poll" type="number" min="5" max="3600" step="1" required>
+                            </div>
+                        </div>
+                        <div class="form-actions">
+                            <button type="submit" id="nas-save" class="btn-primary btn-sm">保存设置</button>
+                            <button type="button" id="nas-apply" class="btn-ghost btn-sm" disabled>应用设置（空闲重启）</button>
+                            <span id="nas-settings-status" class="muted"></span>
+                        </div>
+                    </form>
+                </section>
+
+                <section class="panel config-section" id="config-section">
+                    <div class="panel-header">
+                        <div>
+                            <h2>配置概览（已脱敏）</h2>
+                            <p class="panel-desc">只读展示当前生效的非敏感配置项</p>
+                        </div>
+                    </div>
+                    <div id="config-container">
+                        <p class="muted">正在加载...</p>
+                    </div>
+                </section>
+            </div>
+
+            <!-- ==================== 视图 5：运行日志 ==================== -->
+            <div id="tab-logs" class="tab-content">
+                <section class="panel">
+                    <div class="panel-header">
+                        <div>
+                            <h2>运行日志</h2>
+                            <p id="logs-meta" class="panel-desc">实时查看脱敏后的运行与错误日志</p>
+                        </div>
+                        <div class="panel-header-actions">
+                            <label class="toggle-chip">
+                                <input id="log-autofollow" type="checkbox" class="checkbox" checked>
+                                <span>自动跟随 (5s)</span>
+                            </label>
+                            <button type="button" id="refresh-logs-btn" class="btn-ghost btn-sm">刷新日志</button>
+                        </div>
+                    </div>
+                    <div class="filter-bar">
+                        <select id="log-file-select" class="filter-select">
+                            <option value="streamget">运行与错误日志 (streamget.log)</option>
+                            <option value="playurl">开播与流地址日志 (PlayURL.log)</option>
+                        </select>
+                        <select id="log-level-select" class="filter-select">
+                            <option value="ALL">全部级别</option>
+                            <option value="ERROR">仅 ERROR</option>
+                            <option value="WARNING">仅 WARNING</option>
+                            <option value="INFO">仅 INFO</option>
+                            <option value="DEBUG">仅 DEBUG</option>
+                        </select>
+                        <input id="log-keyword" type="search" class="filter-input" placeholder="关键词筛选...">
+                        <select id="log-lines-select" class="filter-select">
+                            <option value="100">最近 100 行</option>
+                            <option value="200" selected>最近 200 行</option>
+                            <option value="500">最近 500 行</option>
+                        </select>
+                    </div>
+                    <pre id="logs-output" class="log-viewer">正在加载日志...</pre>
+                </section>
+            </div>
+        </main>
     </div>
-</main>
+</div>
+
+<!-- 添加直播间模态框 -->
+<div id="add-room-modal" class="modal">
+    <div class="modal-content">
+        <div class="modal-header">添加监控直播间</div>
+        <p class="modal-desc">支持抖音、快手、B站、小红书、虎牙、斗鱼、YouTube、Twitch 及直链流地址，添加后立即开始监测。</p>
+        <form id="room-form">
+            <div class="field">
+                <label for="room-url">直播间地址</label>
+                <input id="room-url" type="url" placeholder="https://live.douyin.com/xxxx" required>
+            </div>
+            <div class="field">
+                <label for="room-anchor">主播昵称（可选）</label>
+                <input id="room-anchor" type="text" placeholder="留空将自动使用直播间主播名">
+            </div>
+            <div class="field">
+                <label for="room-quality">录制画质</label>
+                <select id="room-quality">
+                    <option value="原画">原画</option>
+                    <option value="蓝光">蓝光</option>
+                    <option value="超清">超清</option>
+                    <option value="高清">高清</option>
+                    <option value="标清">标清</option>
+                    <option value="流畅">流畅</option>
+                </select>
+            </div>
+            <div class="modal-footer">
+                <button type="button" id="cancel-add-room-btn" class="btn-ghost">取消</button>
+                <button type="submit" class="btn-primary">添加并开始监控</button>
+            </div>
+        </form>
+    </div>
+</div>
 
 <!-- 批量导入模态框 -->
 <div id="import-modal" class="modal">
@@ -326,7 +494,7 @@
         <div class="modal-header">批量导入直播间</div>
         <div id="import-alert"></div>
         <form id="import-form">
-            <div>
+            <div class="field">
                 <label for="import-quality">默认录制画质</label>
                 <select id="import-quality">
                     <option value="原画">原画</option>
@@ -337,37 +505,37 @@
                     <option value="流畅">流畅</option>
                 </select>
             </div>
-            <div>
+            <div class="field">
                 <label for="import-text">直播间列表（每行一条，支持纯链接或「画质,链接,主播: 名称」）</label>
                 <textarea id="import-text" rows="8" placeholder="https://live.douyin.com/123456&#10;原画,https://live.bilibili.com/320,主播: 示例主播" required></textarea>
             </div>
             <div class="modal-footer">
-                <button type="button" id="cancel-import-btn" style="background:var(--muted);width:auto;padding:8px 16px;">取消</button>
-                <button type="submit" id="submit-import-btn" style="width:auto;padding:8px 18px;">开始导入</button>
+                <button type="button" id="cancel-import-btn" class="btn-ghost">取消</button>
+                <button type="submit" id="submit-import-btn" class="btn-primary">开始导入</button>
             </div>
         </form>
     </div>
 </div>
 
-<!-- 平台登录凭证（Cookie）热更新模态框（避免使用 cookie-* ID 以防被广告拦截器误隐藏） -->
+<!-- 平台登录凭证（Cookie）热更新模态框（使用 cred-* ID 避免被广告拦截器误隐藏） -->
 <div id="cred-modal" class="modal">
     <div class="modal-content">
-        <div class="modal-header">更新平台 Cookie</div>
-        <p class="muted" style="margin-top:-8px;">仅写入配置文件并立即触发健康复检，页面不会回显明文 Cookie。点击「清除该平台」或留空提交可删除已保存的 Cookie。</p>
+        <div class="modal-header">手动更新平台 Cookie</div>
+        <p class="modal-desc">仅写入配置文件并立即触发健康复检，页面不会回显明文 Cookie。点击「清除该平台」或留空提交可删除已保存的 Cookie。</p>
         <div id="cred-modal-alert"></div>
         <form id="cred-form">
-            <div>
+            <div class="field">
                 <label for="cred-platform">选择平台</label>
                 <select id="cred-platform" required></select>
             </div>
-            <div>
+            <div class="field">
                 <label for="cred-value">Cookie 内容</label>
                 <textarea id="cred-value" rows="5" placeholder="粘贴浏览器复制的完整 Cookie 字符串"></textarea>
             </div>
             <div class="modal-footer">
-                <button type="button" id="clear-cred-btn" class="btn-delete" style="width:auto;padding:8px 14px;margin-right:auto;">清除该平台</button>
-                <button type="button" id="cancel-cred-btn" style="background:var(--muted);width:auto;padding:8px 16px;">取消</button>
-                <button type="submit" id="submit-cred-btn" style="width:auto;padding:8px 18px;">保存并生效</button>
+                <button type="button" id="clear-cred-btn" class="btn-danger" style="margin-right:auto;">清除该平台</button>
+                <button type="button" id="cancel-cred-btn" class="btn-ghost">取消</button>
+                <button type="submit" id="submit-cred-btn" class="btn-primary">保存并生效</button>
             </div>
         </form>
     </div>
@@ -377,9 +545,9 @@
 <div id="qr-cred-modal" class="modal">
     <div class="modal-content qr-modal-content">
         <div class="modal-header">扫码登录自动获取 Cookie</div>
-        <p class="muted" style="margin-top:-8px;">使用对应平台手机 App 扫描下方二维码，确认登录后后台将自动提取完整 Cookie 并热写入配置（页面不会暴露明文 Cookie）。</p>
+        <p class="modal-desc">使用对应平台手机 App 扫描下方二维码，确认登录后后台将自动提取完整 Cookie 并热写入配置（页面绝不暴露明文）。</p>
         <div id="qr-modal-alert"></div>
-        <div style="margin-bottom:12px;">
+        <div class="field" style="margin-bottom:12px;">
             <label for="qr-platform-select">选择扫码平台</label>
             <select id="qr-platform-select">
                 <option value="抖音直播">抖音直播（内置浏览器扫码）</option>
@@ -399,8 +567,8 @@
             <p id="qr-status-message" class="qr-status-message">正在初始化扫码会话...</p>
         </div>
         <div class="modal-footer">
-            <button type="button" id="qr-refresh-btn" style="background:#0ea5e9;width:auto;padding:8px 16px;">🔄 刷新二维码</button>
-            <button type="button" id="qr-close-btn" style="background:var(--muted);width:auto;padding:8px 16px;">关闭</button>
+            <button type="button" id="qr-refresh-btn" class="btn-primary">🔄 刷新二维码</button>
+            <button type="button" id="qr-close-btn" class="btn-ghost">关闭</button>
         </div>
     </div>
 </div>
@@ -411,11 +579,11 @@
         <div class="modal-header">编辑主播信息</div>
         <div id="edit-alert"></div>
         <form id="edit-form">
-            <div>
+            <div class="field">
                 <label for="edit-anchor">主播昵称</label>
                 <input id="edit-anchor" type="text" required>
             </div>
-            <div>
+            <div class="field">
                 <label for="edit-quality">录制画质</label>
                 <select id="edit-quality">
                     <option value="原画">原画</option>
@@ -428,8 +596,8 @@
             </div>
             <input type="hidden" id="edit-url">
             <div class="modal-footer">
-                <button type="button" id="cancel-edit-btn" style="background:var(--muted);">取消</button>
-                <button type="submit">保存</button>
+                <button type="button" id="cancel-edit-btn" class="btn-ghost">取消</button>
+                <button type="submit" class="btn-primary">保存修改</button>
             </div>
         </form>
     </div>
@@ -438,19 +606,19 @@
 <!-- 登录模态框（仅启用控制台鉴权时显示） -->
 <div id="login-modal" class="modal">
     <div class="modal-content">
-        <div class="modal-header">登录 DouyinLiveRecorder 控制台</div>
+        <div class="modal-header">登录 LiveRecorder 控制台</div>
         <div id="login-alert"></div>
         <form id="login-form">
-            <div>
+            <div class="field">
                 <label for="login-username">用户名</label>
-                <input id="login-username" type="text" value="admin" autocomplete="username" required>
+                <input id="login-username" type="text" autocomplete="username" required>
             </div>
-            <div>
+            <div class="field">
                 <label for="login-password">密码</label>
                 <input id="login-password" type="password" autocomplete="current-password" required>
             </div>
             <div class="modal-footer">
-                <button type="submit">登录</button>
+                <button type="submit" id="login-submit" class="btn-primary">登录</button>
             </div>
         </form>
     </div>
@@ -459,12 +627,12 @@
 <!-- 视频播放器模态框 -->
 <div id="player-modal" class="modal">
     <div class="modal-content video-player-modal">
-        <div class="modal-header" id="player-title">视频播放</div>
-        <video id="video-player" controls preload="metadata"></video>
-        <div id="player-status" class="player-status"></div>
+        <div class="modal-header" id="player-title">播放录像</div>
+        <video id="video-player" controls autoplay></video>
+        <p id="player-status" class="player-status"></p>
         <div class="modal-footer">
-            <a id="player-download-link" class="btn-download" href="#" download>⬇ 下载原文件</a>
-            <button type="button" id="close-player-btn" style="background:var(--muted);width:auto;padding:8px 16px;">关闭</button>
+            <a id="player-download-link" class="btn-ghost" href="#" download>⬇ 下载原文件</a>
+            <button type="button" id="close-player-btn" class="btn-ghost">关闭</button>
         </div>
     </div>
 </div>
