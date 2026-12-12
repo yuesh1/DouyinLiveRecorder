@@ -60,7 +60,7 @@ class _SimpleCookieJar:
     def __init__(self):
         self._items: dict[str, str] = {}
 
-    def set(self, name: str, value: str):
+    def set(self, name: str, value: str, **kwargs):
         self._items[name] = value
 
     def __iter__(self):

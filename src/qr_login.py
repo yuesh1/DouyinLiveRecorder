@@ -513,18 +513,26 @@ class QRLoginManager:
             raise RuntimeError(cb_data.get("error_msg") or f"快手登录回调失败 (result={cb_data.get('result')})")
 
         st_token = str(
-            cb_data.get("kuaishou.live.web.st")
+            cb_data.get("kuaishou.live.web_st")
+            or cb_data.get("kuaishou.live.web.st")
             or cb_data.get("serviceToken")
             or ""
         ).strip()
+        at_token = str(cb_data.get("kuaishou.live.web.at") or "").strip()
+        if st_token:
+            http.cookies.set("kuaishou.live.web_st", st_token, domain=".kuaishou.com")
+        if at_token:
+            http.cookies.set("kuaishou.live.web.at", at_token, domain=".kuaishou.com")
+        sts_url = str(cb_data.get("stsUrl") or "https://live.kuaishou.com/rest/infra/sts").strip()
         if st_token:
             try:
                 http.get(
-                    "https://live.kuaishou.com/rest/infra/sts",
+                    sts_url,
                     params={
                         "followUrl": "https://live.kuaishou.com/",
                         "setRootDomain": "true",
                         "authToken": st_token,
+                        "sid": "kuaishou.live.web",
                     },
                     timeout=15,
                     allow_redirects=True,
