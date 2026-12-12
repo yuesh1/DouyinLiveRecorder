@@ -2,9 +2,12 @@
 """媒体文件安全路径解析、HTTP Range/下载传输与 FFmpeg 无损转封装流服务。"""
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
@@ -19,6 +22,9 @@ VIDEO_CONTENT_TYPES = {
     ".mp3": "audio/mpeg",
 }
 REMUX_MEDIA_EXTENSIONS = frozenset({".ts", ".flv", ".mkv"})
+THUMB_VIDEO_EXTENSIONS = frozenset({".ts", ".mp4", ".flv", ".mkv"})
+_THUMB_LOCK = threading.Lock()
+MAX_THUMB_CACHE_FILES = 600
 
 
 def resolve_safe_media_path(download_dir: Optional[str], video_path: str) -> Path:
@@ -248,3 +254,122 @@ def serve_video_file(
         if logger:
             logger.error(f"提供视频文件时出错: {full_path}, 错误: {e}")
         handler.send_error(500, "Internal server error")
+
+
+def _prune_thumb_cache(cache_dir: Path, max_files: int = MAX_THUMB_CACHE_FILES) -> None:
+    try:
+        files = sorted(
+            (p for p in cache_dir.glob("*.jpg") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+        )
+        excess = len(files) - max_files
+        for old in files[: max(0, excess)]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def get_or_create_thumbnail(
+    resolved_path: Path,
+    cache_dir: Path,
+    *,
+    timeout: float = 12.0,
+) -> Optional[Path]:
+    """为视频文件生成并缓存 320px 宽 JPEG 封面图；纯音频或失败返回 None。"""
+    if resolved_path.suffix.lower() not in THUMB_VIDEO_EXTENSIONS:
+        return None
+    if not shutil.which("ffmpeg"):
+        return None
+
+    try:
+        st = resolved_path.stat()
+    except OSError:
+        return None
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(
+        f"{resolved_path}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8", "ignore")
+    ).hexdigest()[:24]
+    thumb_path = cache_dir / f"{digest}.jpg"
+    if thumb_path.is_file() and thumb_path.stat().st_size > 0:
+        return thumb_path
+
+    tmp_path = cache_dir / f".{digest}.{os.getpid()}.{threading.get_ident()}.tmp.jpg"
+    with _THUMB_LOCK:
+        if thumb_path.is_file() and thumb_path.stat().st_size > 0:
+            return thumb_path
+        # 先尝试第 2 秒抽帧避开黑屏，若视频过短回退到第 0 秒
+        for seek in ("00:00:02", "00:00:00"):
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-ss", seek,
+                "-i", str(resolved_path),
+                "-frames:v", "1",
+                "-vf", "scale=320:-2",
+                "-q:v", "6",
+                str(tmp_path),
+            ]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
+                if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+                    os.replace(tmp_path, thumb_path)
+                    _prune_thumb_cache(cache_dir)
+                    return thumb_path
+            except (OSError, subprocess.SubprocessError):
+                pass
+            finally:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+    return None
+
+
+def serve_video_thumbnail(
+    handler: Any,
+    download_dir: Optional[str],
+    cache_dir: Optional[str],
+    video_path: str,
+    *,
+    head_only: bool = False,
+    logger: Any = None,
+) -> None:
+    """提供视频封面缩略图服务（受路径穿越校验与 DashboardAuth Cookie 保护）。"""
+    try:
+        resolved_path = resolve_safe_media_path(download_dir, video_path)
+    except PermissionError:
+        handler.send_error(403, "Access denied")
+        return
+    except FileNotFoundError:
+        handler.send_error(404, "File not found")
+        return
+
+    if not cache_dir:
+        handler.send_error(404, "Thumbnail cache unavailable")
+        return
+
+    thumb_path = get_or_create_thumbnail(resolved_path, Path(cache_dir))
+    if thumb_path is None or not thumb_path.is_file():
+        handler.send_error(404, "Thumbnail unavailable")
+        return
+
+    try:
+        data = thumb_path.read_bytes()
+        handler.send_response(200)
+        handler.send_header("Content-Type", "image/jpeg")
+        handler.send_header("Content-Length", str(len(data)))
+        handler.end_headers()
+        if not head_only:
+            handler.wfile.write(data)
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        pass
+    except OSError as exc:
+        if logger:
+            logger.debug(f"发送封面缩略图失败: {exc}")

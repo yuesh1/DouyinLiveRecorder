@@ -614,6 +614,14 @@ function renderRecordings(recordings, archive) {
     const rows = pageItems.map(rec => {
         const ext = (rec.extension || (rec.filename && rec.filename.includes('.') ? rec.filename.split('.').pop() : '') || '').toLowerCase();
         const encodedPath = rec.playable ? encodeMediaPath(rec.path) : '';
+        const isVideoThumb = rec.playable && ['ts', 'mp4', 'flv', 'mkv'].includes(ext);
+        const thumbHtml = isVideoThumb
+            ? `<div class="thumb-wrap btn-play" data-path="${escapeHTML(rec.path)}" data-filename="${escapeHTML(rec.filename)}" data-ext="${escapeHTML(ext)}" title="点击播放">
+                   <img class="rec-thumb" loading="lazy" src="/api/video/thumb/${escapeHTML(encodedPath)}" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='inline';">
+                   <span class="thumb-fallback" style="display:none;">🎬</span>
+                   <span class="thumb-play-overlay">▶</span>
+               </div>`
+            : `<div class="thumb-wrap" style="cursor:default;"><span class="thumb-fallback">${rec.playable ? '🎵' : '—'}</span></div>`;
         const actionsHtml = rec.playable
             ? `<button class="btn-play" data-path="${escapeHTML(rec.path)}" data-filename="${escapeHTML(rec.filename)}" data-ext="${escapeHTML(ext)}">▶ 播放</button>` +
               `<a class="btn-download" href="/api/video/${escapeHTML(encodedPath)}?download=1" download="${escapeHTML(rec.filename)}">⬇ 下载</a>` +
@@ -634,6 +642,7 @@ function renderRecordings(recordings, archive) {
         }
         return `
         <tr>
+            <td class="thumb-cell">${thumbHtml}</td>
             <td>
                 <div>${escapeHTML(rec.anchor)}</div>
                 <div class="muted">${escapeHTML(rec.platform)}</div>
@@ -652,6 +661,7 @@ function renderRecordings(recordings, archive) {
         <table>
             <thead>
                 <tr>
+                    <th class="thumb-cell">封面</th>
                     <th>主播</th>
                     <th>文件名</th>
                     <th>录制时间</th>
@@ -822,13 +832,83 @@ function switchTab(tabName) {
     }
 }
 
+const recordingsStatsEl = document.getElementById('recordings-stats');
+const retentionForm = document.getElementById('retention-form');
+const retentionAlert = document.getElementById('retention-alert');
+const retentionPreviewBox = document.getElementById('retention-preview-box');
+let retentionDirty = false;
+
+function renderRecordingStats(stats) {
+    if (!stats || !recordingsStatsEl) return;
+    const topAnchorsHtml = (stats.top_anchors || []).slice(0, 4).map(a =>
+        `<button type="button" class="anchor-tag" data-anchor="${escapeHTML(a.anchor)}">${escapeHTML(a.anchor)} (${escapeHTML(a.count)} · ${escapeHTML(a.size_gb)}GB)</button>`
+    ).join('') || '<span class="muted">暂无数据</span>';
+    recordingsStatsEl.innerHTML = `
+        <div class="stat-card">
+            <div class="stat-label">录播总数</div>
+            <div class="stat-value">${escapeHTML(stats.total_files)} 个</div>
+            <div class="stat-sub">今日新增 ${escapeHTML(stats.today_count)} · 近 7 天 ${escapeHTML(stats.recent_7d_count)}</div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-label">媒体库占用</div>
+            <div class="stat-value">${escapeHTML(stats.total_size_gb)} GB</div>
+            <div class="stat-sub">近 7 天新增 ${escapeHTML(stats.recent_7d_gb)} GB</div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-label">已探测总时长</div>
+            <div class="stat-value">${escapeHTML(stats.total_duration_hours)} 小时</div>
+            <div class="stat-sub">已解析元数据 ${escapeHTML(stats.probed_count)} / ${escapeHTML(stats.total_files)}</div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-label">录播最多主播（点击筛选）</div>
+            <div class="anchor-tags">${topAnchorsHtml}</div>
+        </div>
+    `;
+    recordingsStatsEl.querySelectorAll('.anchor-tag').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const search = document.getElementById('rec-search');
+            if (search) {
+                search.value = btn.dataset.anchor || '';
+                recordingsPage = 1;
+                renderRecordings(cachedRecordings, cachedArchiveStatus);
+            }
+        });
+    });
+}
+
+function renderRetentionPolicy(policy) {
+    if (!policy || retentionDirty) return;
+    document.getElementById('ret-enabled').checked = Boolean(policy.enabled);
+    document.getElementById('ret-max-days').value = policy.max_days ?? 0;
+    document.getElementById('ret-max-gb').value = policy.max_gb ?? 0;
+    document.getElementById('ret-interval').value = policy.interval_minutes ?? 30;
+}
+
+function readRetentionDraftPayload() {
+    return {
+        enabled: document.getElementById('ret-enabled').checked,
+        max_days: Number(document.getElementById('ret-max-days').value || 0),
+        max_gb: Number(document.getElementById('ret-max-gb').value || 0),
+        interval_minutes: Number(document.getElementById('ret-interval').value || 30)
+    };
+}
+
 async function loadRecordings() {
     const request = ++recordingsRequest;
-    const [recordings, archive] = await Promise.allSettled([
+    const [recordings, archive, statsRes, retentionRes] = await Promise.allSettled([
         fetchJSON('/api/recordings'),
-        nasEnabled ? fetchJSON('/api/nas/status') : null
+        nasEnabled ? fetchJSON('/api/nas/status') : null,
+        fetchJSON('/api/stats'),
+        fetchJSON('/api/retention')
     ]);
     if (request !== recordingsRequest) return;
+
+    if (statsRes.status === 'fulfilled' && statsRes.value && statsRes.value.stats) {
+        renderRecordingStats(statsRes.value.stats);
+    }
+    if (retentionRes.status === 'fulfilled' && retentionRes.value && retentionRes.value.policy) {
+        renderRetentionPolicy(retentionRes.value.policy);
+    }
 
     const status = archive.value;
     if (archive.status === 'rejected') {
@@ -1480,6 +1560,92 @@ testPushBtn.addEventListener('click', async () => {
 });
 
 document.getElementById('refresh-logs-btn').addEventListener('click', loadLogs);
+
+retentionForm.addEventListener('input', () => { retentionDirty = true; });
+retentionForm.addEventListener('change', () => { retentionDirty = true; });
+retentionForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const btn = document.getElementById('ret-save-btn');
+    btn.disabled = true;
+    btn.textContent = '保存中...';
+    try {
+        const data = await fetchJSON('/api/retention', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(readRetentionDraftPayload())
+        });
+        retentionDirty = false;
+        renderRetentionPolicy(data.policy);
+        setAlert('自动清理策略已保存 ✅', 'success', retentionAlert);
+    } catch (error) {
+        setAlert(`保存失败: ${error.message}`, 'error', retentionAlert);
+    } finally {
+        btn.disabled = false;
+        btn.textContent = '保存策略';
+    }
+});
+
+document.getElementById('ret-preview-btn').addEventListener('click', async () => {
+    const btn = document.getElementById('ret-preview-btn');
+    btn.disabled = true;
+    btn.textContent = '预览计算中...';
+    try {
+        const data = await fetchJSON('/api/retention/preview', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(readRetentionDraftPayload())
+        });
+        const plan = data.plan;
+        retentionPreviewBox.style.display = 'block';
+        if (!plan.candidate_count) {
+            retentionPreviewBox.innerHTML = `<div class="muted">按当前规则（共 ${escapeHTML(plan.total_files)} 个文件 / ${escapeHTML(plan.total_gb)} GB），暂无需要清理的旧录播文件。</div>`;
+        } else {
+            const itemsHtml = plan.candidates.slice(0, 50).map(c =>
+                `<div>• <strong>${escapeHTML(c.filename)}</strong> (${escapeHTML(c.size_mb)} MB · ${escapeHTML(c.modified)} · ${escapeHTML(c.reason)})</div>`
+            ).join('');
+            const more = plan.candidate_count > 50 ? `<div class="muted">... 还有 ${plan.candidate_count - 50} 个文件</div>` : '';
+            retentionPreviewBox.innerHTML = `
+                <div style="margin-bottom:8px;"><strong>试运行预览：</strong>将清理 <strong>${escapeHTML(plan.candidate_count)}</strong> 个文件，预计释放 <strong>${escapeHTML(plan.reclaim_gb)} GB (${escapeHTML(plan.reclaim_mb)} MB)</strong></div>
+                ${itemsHtml}${more}
+            `;
+        }
+    } catch (error) {
+        setAlert(`预览失败: ${error.message}`, 'error', retentionAlert);
+    } finally {
+        btn.disabled = false;
+        btn.textContent = '👁 预览将清理文件';
+    }
+});
+
+document.getElementById('ret-run-btn').addEventListener('click', async () => {
+    const draft = readRetentionDraftPayload();
+    if (!draft.max_days && !draft.max_gb) {
+        setAlert('请先设置「保留天数」或「录播目录上限 GB」后再执行清理', 'error', retentionAlert);
+        return;
+    }
+    if (!confirm(`确定要按当前条件（保留天数=${draft.max_days}，上限=${draft.max_gb}GB）立即清理旧录播吗？\n\n建议先点「预览将清理文件」确认清单！`)) {
+        return;
+    }
+    const btn = document.getElementById('ret-run-btn');
+    btn.disabled = true;
+    btn.textContent = '清理中...';
+    try {
+        const data = await fetchJSON('/api/retention/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(draft)
+        });
+        const r = data.result;
+        setAlert(`清理完成：已删除 ${r.deleted_count} 个文件，释放 ${r.freed_gb} GB (${r.freed_mb} MB) ✅`, 'success', retentionAlert);
+        retentionPreviewBox.style.display = 'none';
+        await loadRecordings();
+    } catch (error) {
+        setAlert(`清理失败: ${error.message}`, 'error', retentionAlert);
+    } finally {
+        btn.disabled = false;
+        btn.textContent = '🧹 立即执行清理';
+    }
+});
 document.getElementById('log-file-select').addEventListener('change', loadLogs);
 document.getElementById('log-level-select').addEventListener('change', loadLogs);
 document.getElementById('log-lines-select').addEventListener('change', loadLogs);

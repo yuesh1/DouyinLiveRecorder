@@ -210,6 +210,7 @@
 
     <!-- 录制历史标签页 -->
     <div id="tab-recordings" class="tab-content">
+        <div id="recordings-stats" class="stats-grid"></div>
         <section>
             <h2>录制历史</h2>
             <div id="recordings-alert" role="status"></div>
@@ -235,6 +236,39 @@
                 <p>正在加载...</p>
             </div>
             <div id="recordings-pagination" class="pagination" style="display:none;"></div>
+        </section>
+
+        <section id="retention-section" style="margin-top:18px;">
+            <div class="section-header">
+                <h2>自动保留与空间清理策略</h2>
+                <span class="muted">默认关闭；始终保护近 10 分钟内写入的视频文件</span>
+            </div>
+            <div id="retention-alert" role="status"></div>
+            <form id="retention-form">
+                <div class="settings-grid">
+                    <div>
+                        <label for="ret-max-days">保留天数（0 表示不限）</label>
+                        <input id="ret-max-days" type="number" min="0" max="3650" step="1" value="0">
+                    </div>
+                    <div>
+                        <label for="ret-max-gb">录播目录上限 GB（0 表示不限）</label>
+                        <input id="ret-max-gb" type="number" min="0" max="100000" step="1" value="0">
+                    </div>
+                    <div>
+                        <label for="ret-interval">后台检查间隔（分钟）</label>
+                        <input id="ret-interval" type="number" min="5" max="1440" step="5" value="30">
+                    </div>
+                </div>
+                <div class="checkbox-row">
+                    <label><input id="ret-enabled" type="checkbox" class="checkbox"> 启用定时自动清理最旧录播</label>
+                </div>
+                <div class="toolbar" style="margin-bottom:0;">
+                    <button type="submit" id="ret-save-btn" class="btn-small">保存策略</button>
+                    <button type="button" id="ret-preview-btn" class="btn-small" style="background:#0284c7;color:white;">👁 预览将清理文件</button>
+                    <button type="button" id="ret-run-btn" class="btn-small btn-delete">🧹 立即执行清理</button>
+                </div>
+            </form>
+            <div id="retention-preview-box" class="retention-preview" style="display:none;"></div>
         </section>
     </div>
 

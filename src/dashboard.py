@@ -36,6 +36,14 @@ from .media_stream import (
     resolve_safe_media_path,
     serve_remux_stream,
     serve_video_file,
+    serve_video_thumbnail,
+)
+from .retention import (
+    RetentionPolicy,
+    execute_retention_cleanup,
+    plan_retention_cleanup,
+    read_retention_policy,
+    save_retention_policy,
 )
 
 if TYPE_CHECKING:
@@ -83,6 +91,7 @@ class DashboardState:
     cookie_monitor: CookieHealthMonitor | None = None
     auth: DashboardAuth | None = None
     log_dir: Optional[str] = None
+    thumb_cache_dir: Optional[str] = None
     room_health: RoomHealthTracker | None = None
     on_check_now: Callable[[str], bool] | None = None
     test_push_fn: Callable[[], Dict[str, Any]] | None = None
@@ -557,6 +566,132 @@ class DashboardState:
     def resolve_video_path(self, video_path: str) -> Path:
         return resolve_safe_media_path(self.download_dir, video_path)
 
+    def get_thumb_cache_dir(self) -> Optional[str]:
+        if self.thumb_cache_dir:
+            return self.thumb_cache_dir
+        if self.config_path:
+            return str(Path(self.config_path).resolve().parent / ".thumbs")
+        return None
+
+    def compute_recording_stats(self) -> Dict[str, Any]:
+        """统计录播媒体库总文件数、总体积、已探测总时长、近 7 天及平台/主播 Top 分布。"""
+        recordings = self.list_recordings()
+        now = datetime.datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
+        seven_days_ago = now - datetime.timedelta(days=7)
+
+        total_bytes = 0
+        total_duration_sec = 0.0
+        probed_count = 0
+        today_count = 0
+        recent_7d_count = 0
+        recent_7d_bytes = 0
+        by_platform: Dict[str, Dict[str, Any]] = {}
+        by_anchor: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+        for rec in recordings:
+            size = int(rec.get("size") or 0)
+            total_bytes += size
+            dur = rec.get("duration_sec")
+            if isinstance(dur, (int, float)) and dur > 0:
+                total_duration_sec += float(dur)
+                probed_count += 1
+
+            mod_str = str(rec.get("modified") or "")
+            if mod_str.startswith(today_str):
+                today_count += 1
+            try:
+                mod_dt = datetime.datetime.fromisoformat(mod_str.replace(" ", "T"))
+                if mod_dt >= seven_days_ago:
+                    recent_7d_count += 1
+                    recent_7d_bytes += size
+            except ValueError:
+                pass
+
+            plat = str(rec.get("platform") or "未知")
+            anchor = str(rec.get("anchor") or "未知")
+            p_item = by_platform.setdefault(plat, {"platform": plat, "count": 0, "size": 0})
+            p_item["count"] += 1
+            p_item["size"] += size
+
+            a_key = (plat, anchor)
+            a_item = by_anchor.setdefault(a_key, {"platform": plat, "anchor": anchor, "count": 0, "size": 0})
+            a_item["count"] += 1
+            a_item["size"] += size
+
+        gb = 1024 ** 3
+        platforms_sorted = sorted(by_platform.values(), key=lambda x: x["size"], reverse=True)
+        anchors_sorted = sorted(by_anchor.values(), key=lambda x: x["size"], reverse=True)[:6]
+
+        return {
+            "total_files": len(recordings),
+            "total_size_gb": round(total_bytes / gb, 2),
+            "total_duration_hours": round(total_duration_sec / 3600.0, 2),
+            "probed_count": probed_count,
+            "today_count": today_count,
+            "recent_7d_count": recent_7d_count,
+            "recent_7d_gb": round(recent_7d_bytes / gb, 2),
+            "by_platform": [
+                {"platform": p["platform"], "count": p["count"], "size_gb": round(p["size"] / gb, 2)}
+                for p in platforms_sorted
+            ],
+            "top_anchors": [
+                {
+                    "platform": a["platform"],
+                    "anchor": a["anchor"],
+                    "count": a["count"],
+                    "size_gb": round(a["size"] / gb, 2),
+                }
+                for a in anchors_sorted
+            ],
+        }
+
+    def get_retention_policy(self) -> Dict[str, Any]:
+        policy = read_retention_policy(self.config_path, self.encoding, self.config_file_lock)
+        return policy.to_dict()
+
+    def update_retention_policy(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        policy = save_retention_policy(self.config_path, self.encoding, self.config_file_lock, payload)
+        return policy.to_dict()
+
+    def _policy_from_payload_or_saved(self, payload: Dict[str, Any]) -> RetentionPolicy:
+        saved = read_retention_policy(self.config_path, self.encoding, self.config_file_lock)
+        if not payload:
+            return saved
+        max_days = saved.max_days
+        max_gb = saved.max_gb
+        enabled = saved.enabled
+        if "max_days" in payload:
+            try:
+                max_days = int(payload["max_days"])
+            except (TypeError, ValueError):
+                raise ValueError("保留天数必须是整数") from None
+            if not 0 <= max_days <= 3650:
+                raise ValueError("保留天数必须在 0 到 3650 之间")
+        if "max_gb" in payload:
+            try:
+                max_gb = round(float(payload["max_gb"]), 2)
+            except (TypeError, ValueError):
+                raise ValueError("最大占用空间(GB)必须是数字") from None
+            if not 0.0 <= max_gb <= 100000.0:
+                raise ValueError("最大占用空间(GB)必须在 0 到 100000 之间")
+        if "enabled" in payload:
+            enabled = bool(payload["enabled"])
+        return RetentionPolicy(
+            enabled=enabled,
+            max_days=max_days,
+            max_gb=max_gb,
+            interval_minutes=saved.interval_minutes,
+        )
+
+    def preview_retention(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        policy = self._policy_from_payload_or_saved(payload)
+        return plan_retention_cleanup(self.download_dir, policy)
+
+    def run_retention(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        policy = self._policy_from_payload_or_saved(payload)
+        return execute_retention_cleanup(self.download_dir, policy, logger=self.logger)
+
     def list_live_rooms(self) -> List[Dict[str, Any]]:
         now = datetime.datetime.now()
         with self.recording_lock:
@@ -786,6 +921,9 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         query_params = parse_qs(parsed.query)
         if not self._require_auth("HEAD", parsed.path):
             return
+        if parsed.path.startswith("/api/video/thumb/"):
+            video_path = unquote(parsed.path[17:])
+            return self._serve_thumbnail(video_path, head_only=True)
         if parsed.path.startswith("/api/video/stream/"):
             video_path = unquote(parsed.path[18:])
             return self._serve_remux_stream(video_path, head_only=True)
@@ -845,6 +983,10 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
             })
         if parsed.path == "/api/settings/basic":
             return self._json_response({"settings": self.state.read_basic_settings()})
+        if parsed.path == "/api/stats":
+            return self._json_response({"stats": self.state.compute_recording_stats()})
+        if parsed.path == "/api/retention":
+            return self._json_response({"policy": self.state.get_retention_policy()})
         if parsed.path == "/api/logs":
             log_key = (query_params.get("file", ["streamget"])[0] or "streamget").strip().lower()
             level = (query_params.get("level", ["ALL"])[0] or "ALL").strip().upper()
@@ -878,7 +1020,11 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/recordings":
             return self._json_response({"recordings": self.state.list_recordings()})
 
-        # 视频文件服务（转封装流路由需优先于 /api/video/）
+        # 视频文件服务（缩略图与转封装流路由需优先于 /api/video/）
+        if parsed.path.startswith("/api/video/thumb/"):
+            video_path = unquote(parsed.path[17:])
+            return self._serve_thumbnail(video_path, head_only=False)
+
         if parsed.path.startswith("/api/video/stream/"):
             video_path = unquote(parsed.path[18:])
             return self._serve_remux_stream(video_path, head_only=False)
@@ -1017,6 +1163,27 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 return self._json_response({"error": f"推送测试失败: {exc}"}, status=500)
             return self._json_response({"result": result})
 
+        if parsed.path == "/api/retention":
+            try:
+                policy = self.state.update_retention_policy(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response({"policy": policy})
+
+        if parsed.path == "/api/retention/preview":
+            try:
+                plan = self.state.preview_retention(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response({"plan": plan})
+
+        if parsed.path == "/api/retention/run":
+            try:
+                result = self.state.run_retention(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response({"result": result})
+
         return self._json_response({"error": "未知接口"}, status=404)
 
     def do_DELETE(self):
@@ -1048,6 +1215,27 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/recordings":
             try:
                 result = self.state.delete_recordings(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response({"result": result})
+
+        if parsed.path == "/api/retention":
+            try:
+                policy = self.state.update_retention_policy(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response({"policy": policy})
+
+        if parsed.path == "/api/retention/preview":
+            try:
+                plan = self.state.preview_retention(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            return self._json_response({"plan": plan})
+
+        if parsed.path == "/api/retention/run":
+            try:
+                result = self.state.run_retention(payload)
             except ValueError as exc:
                 return self._json_response({"error": str(exc)}, status=400)
             return self._json_response({"result": result})
@@ -1115,6 +1303,16 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _serve_thumbnail(self, video_path: str, *, head_only: bool = False):
+        serve_video_thumbnail(
+            self,
+            self.state.download_dir,
+            self.state.get_thumb_cache_dir(),
+            video_path,
+            head_only=head_only,
+            logger=self.state.logger,
+        )
 
     def _serve_remux_stream(self, video_path: str, *, head_only: bool = False):
         serve_remux_stream(

@@ -38,6 +38,7 @@ from src.dashboard_auth import DashboardAuth
 from src.lifecycle import RoomHealthTracker, RoomLifecycleController, atomic_write_lines, normalize_url
 from src.nas_recording import finalize_native_recording
 from src.proxy import ProxyDetector
+from src.retention import execute_retention_cleanup, read_retention_policy
 from src.shutdown import ShutdownCoordinator, stop_process_gracefully
 from src.webdav_client import WebDavUploader
 from src.utils import logger
@@ -79,6 +80,8 @@ lifecycle = RoomLifecycleController()
 room_health = RoomHealthTracker()
 running_list_lock = threading.Lock()
 empty_url_prompt_logged = False
+last_retention_check_at = 0.0
+retention_running_lock = threading.Lock()
 disk_guard = DiskGuard(logger=logger)
 cookie_monitor = CookieHealthMonitor(logger=logger)
 cookie_monitor_started = False
@@ -2442,6 +2445,7 @@ while True:
                 cookie_monitor=cookie_monitor,
                 auth=dashboard_auth,
                 log_dir=f'{script_path}/logs',
+                thumb_cache_dir=str(session_store_dir / "thumbs"),
                 room_health=room_health,
                 on_check_now=lifecycle.request_check_now,
                 test_push_fn=test_push_channels,
@@ -2535,6 +2539,36 @@ while True:
     if first_run:
         utils.check_disk_capacity(check_path, show=True)
     disk_guard.evaluate(check_path, disk_space_limit, mid_recording=False)
+
+    # 按配置周期在后台执行自动保留清理（默认关闭，仅在显式启用且到达检查间隔时触发）
+    if dashboard_server is not None:
+        try:
+            retention_policy = read_retention_policy(
+                config_file,
+                text_encoding,
+                dashboard_server.state.config_file_lock,
+            )
+            now_mono_ret = time.monotonic()
+            if (
+                retention_policy.enabled
+                and (retention_policy.max_days > 0 or retention_policy.max_gb > 0)
+                and (now_mono_ret - last_retention_check_at) >= retention_policy.interval_minutes * 60
+                and retention_running_lock.acquire(blocking=False)
+            ):
+                last_retention_check_at = now_mono_ret
+                target_ret_dir = dashboard_server.state.download_dir
+
+                def _run_retention_bg(d=target_ret_dir, p=retention_policy) -> None:
+                    try:
+                        execute_retention_cleanup(d, p, logger=logger)
+                    except Exception as exc:
+                        logger.warning(f"后台自动清理异常: {exc}")
+                    finally:
+                        retention_running_lock.release()
+
+                threading.Thread(target=_run_retention_bg, name="retention_cleaner", daemon=True).start()
+        except Exception as exc:
+            logger.debug(f"读取自动清理策略失败: {exc}")
 
 
     def contains_url(string: str) -> bool:
