@@ -356,25 +356,196 @@ function openCookieModal(defaultPlatform = '') {
     cookieModal.classList.add('show');
 }
 
-function renderCookieHealth(cookiesMap, platformsList) {
+let cachedQrPlatforms = [
+    { platform: '抖音直播', mode: 'playwright', label: '抖音 App 扫码', available: true },
+    { platform: '快手直播', mode: 'http', label: '快手 App 扫码', available: true },
+    { platform: 'B站直播', mode: 'http', label: '哔哩哔哩 App 扫码', available: true },
+];
+const qrCookieModal = document.getElementById('qr-cookie-modal');
+const qrModalAlert = document.getElementById('qr-modal-alert');
+const qrPlatformSelect = document.getElementById('qr-platform-select');
+const qrLoginImg = document.getElementById('qr-login-img');
+const qrPlaceholder = document.getElementById('qr-placeholder');
+const qrStatusPill = document.getElementById('qr-status-pill');
+const qrStatusMessage = document.getElementById('qr-status-message');
+const qrTimer = document.getElementById('qr-timer');
+const qrRefreshBtn = document.getElementById('qr-refresh-btn');
+const qrCloseBtn = document.getElementById('qr-close-btn');
+let activeQrSessionId = '';
+let qrPollTimer = null;
+
+const QR_STATUS_STYLES = {
+    initializing: { label: '准备中', bg: 'rgba(148,163,184,0.2)', color: '#cbd5e1' },
+    waiting: { label: '等待扫码', bg: 'rgba(56,189,248,0.2)', color: '#38bdf8' },
+    scanned: { label: '已扫码，请确认', bg: 'rgba(245,158,11,0.2)', color: '#fbbf24' },
+    success: { label: '登录成功 ✅', bg: 'rgba(52,211,153,0.2)', color: '#34d399' },
+    expired: { label: '已过期', bg: 'rgba(251,113,133,0.2)', color: '#fb7185' },
+    error: { label: '出错', bg: 'rgba(251,113,133,0.2)', color: '#fb7185' },
+    cancelled: { label: '已取消', bg: 'rgba(148,163,184,0.2)', color: '#94a3b8' },
+};
+
+function stopQrPolling() {
+    if (qrPollTimer) {
+        clearInterval(qrPollTimer);
+        qrPollTimer = null;
+    }
+}
+
+async function cancelActiveQrSession() {
+    stopQrPolling();
+    const sid = activeQrSessionId;
+    activeQrSessionId = '';
+    if (!sid) return;
+    try {
+        await fetchJSON('/api/cookies/qr/cancel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ session_id: sid }),
+        });
+    } catch {
+        // 忽略关闭时取消失败
+    }
+}
+
+function renderQrState(session) {
+    const st = QR_STATUS_STYLES[session.status] || QR_STATUS_STYLES.initializing;
+    qrStatusPill.textContent = st.label;
+    qrStatusPill.style.background = st.bg;
+    qrStatusPill.style.color = st.color;
+    qrStatusMessage.textContent = session.message || '';
+    if (session.expires_in > 0 && ['initializing', 'waiting', 'scanned'].includes(session.status)) {
+        qrTimer.textContent = `剩余 ${session.expires_in} 秒`;
+    } else {
+        qrTimer.textContent = '';
+    }
+    if (session.qr_image) {
+        qrLoginImg.src = session.qr_image;
+        qrLoginImg.style.display = 'block';
+        qrPlaceholder.style.display = 'none';
+    } else {
+        qrLoginImg.style.display = 'none';
+        qrPlaceholder.style.display = 'block';
+        qrPlaceholder.textContent = session.message || '正在获取二维码...';
+    }
+}
+
+async function pollQrSession(sessionId) {
+    if (!sessionId || sessionId !== activeQrSessionId) return;
+    try {
+        const data = await fetchJSON(`/api/cookies/qr/status?session_id=${encodeURIComponent(sessionId)}`);
+        if (sessionId !== activeQrSessionId) return;
+        const sess = data.session;
+        renderQrState(sess);
+        if (sess.status === 'success') {
+            stopQrPolling();
+            activeQrSessionId = '';
+            setAlert(sess.message || `已自动保存「${sess.platform}」Cookie ✅`, 'success', cookieSectionAlert);
+            await refreshAll();
+            setTimeout(() => {
+                if (qrCookieModal.classList.contains('show') && !activeQrSessionId) {
+                    qrCookieModal.classList.remove('show');
+                }
+            }, 1500);
+        } else if (['expired', 'error', 'cancelled'].includes(sess.status)) {
+            stopQrPolling();
+            activeQrSessionId = '';
+        }
+    } catch (error) {
+        if (sessionId !== activeQrSessionId) return;
+        stopQrPolling();
+        activeQrSessionId = '';
+        setAlert(`轮询扫码状态失败: ${error.message}`, 'error', qrModalAlert);
+    }
+}
+
+async function startQrSessionForPlatform(platform) {
+    await cancelActiveQrSession();
+    qrModalAlert.innerHTML = '';
+    qrLoginImg.style.display = 'none';
+    qrPlaceholder.style.display = 'block';
+    qrPlaceholder.textContent = platform === '抖音直播'
+        ? '正在启动内置浏览器打开抖音登录页，通常需要 3~6 秒...'
+        : '正在获取官方登录二维码...';
+    renderQrState({
+        status: 'initializing',
+        message: qrPlaceholder.textContent,
+        qr_image: '',
+        expires_in: 0,
+    });
+    qrRefreshBtn.disabled = true;
+    try {
+        const data = await fetchJSON('/api/cookies/qr/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ platform }),
+        });
+        const sess = data.session;
+        activeQrSessionId = sess.session_id;
+        renderQrState(sess);
+        if (!['success', 'expired', 'error', 'cancelled'].includes(sess.status)) {
+            qrPollTimer = setInterval(() => pollQrSession(activeQrSessionId), 1500);
+        }
+    } catch (error) {
+        renderQrState({
+            status: 'error',
+            message: error.message || '无法发起扫码登录',
+            qr_image: '',
+            expires_in: 0,
+        });
+        setAlert(error.message || '启动扫码失败', 'error', qrModalAlert);
+    } finally {
+        qrRefreshBtn.disabled = false;
+    }
+}
+
+function openQrCookieModal(defaultPlatform = '') {
+    const list = cachedQrPlatforms.length ? cachedQrPlatforms : [
+        { platform: '抖音直播', available: true },
+        { platform: '快手直播', available: true },
+        { platform: 'B站直播', available: true },
+    ];
+    qrPlatformSelect.innerHTML = list.map(item => {
+        const suffix = item.available ? '' : '（需浏览器镜像）';
+        return `<option value="${escapeHTML(item.platform)}">${escapeHTML(item.platform)}${suffix}</option>`;
+    }).join('');
+    if (defaultPlatform && list.some(i => i.platform === defaultPlatform)) {
+        qrPlatformSelect.value = defaultPlatform;
+    }
+    qrCookieModal.classList.add('show');
+    startQrSessionForPlatform(qrPlatformSelect.value);
+}
+
+async function closeQrCookieModal() {
+    qrCookieModal.classList.remove('show');
+    await cancelActiveQrSession();
+}
+
+function renderCookieHealth(cookiesMap, platformsList, qrPlatformsList) {
     if (Array.isArray(platformsList)) {
         cachedCookiePlatforms = platformsList;
     }
+    if (Array.isArray(qrPlatformsList) && qrPlatformsList.length) {
+        cachedQrPlatforms = qrPlatformsList;
+    }
+    const qrSupportedSet = new Set(cachedQrPlatforms.map(item => item.platform));
     const entries = Object.values(cookiesMap || {});
     cookieHealthSection.hidden = false;
     if (!entries.length) {
-        cookieHealthContainer.innerHTML = '<p class="muted">当前尚未配置受监控的平台 Cookie，可点击右上角「更新 / 添加 Cookie」在线配置。</p>';
+        cookieHealthContainer.innerHTML = '<p class="muted">当前尚未配置受监控的平台 Cookie，可点击右上角「扫码获取 Cookie」或「手动更新 / 添加 Cookie」在线配置。</p>';
         return;
     }
     const rows = entries.map(item => {
         const style = COOKIE_HEALTH_STYLES.get(item.state) || COOKIE_HEALTH_STYLES.get('unknown');
+        const qrBtn = qrSupportedSet.has(item.platform)
+            ? `<button type="button" class="btn-check btn-cookie-qr" data-platform="${escapeHTML(item.platform)}">扫码获取</button>`
+            : '';
         return `
         <tr>
             <td>${escapeHTML(item.platform)}</td>
             <td><span class="pill" style="background:${style.bg};color:${style.color};">${style.label}</span></td>
             <td>${escapeHTML(item.reason || '—')}</td>
             <td class="muted">${escapeHTML(item.checked_at || '—')}</td>
-            <td><button type="button" class="btn-edit btn-cookie-edit" data-platform="${escapeHTML(item.platform)}">更新</button></td>
+            <td>${qrBtn}<button type="button" class="btn-edit btn-cookie-edit" data-platform="${escapeHTML(item.platform)}">手动更新</button></td>
         </tr>
     `;
     }).join('');
@@ -392,6 +563,9 @@ function renderCookieHealth(cookiesMap, platformsList) {
             <tbody>${rows}</tbody>
         </table>
     `;
+    cookieHealthContainer.querySelectorAll('.btn-cookie-qr').forEach(btn => {
+        btn.addEventListener('click', () => openQrCookieModal(btn.dataset.platform));
+    });
     cookieHealthContainer.querySelectorAll('.btn-cookie-edit').forEach(btn => {
         btn.addEventListener('click', () => openCookieModal(btn.dataset.platform));
     });
@@ -1063,7 +1237,7 @@ async function refreshAll() {
         cachedLiveByUrl = new Map(liveList.filter(i => i.live_url).map(i => [i.live_url, i]));
         renderLive(liveList);
         renderRooms(rooms.rooms || []);
-        renderCookieHealth(cookiesHealth.cookies || {}, cookiesHealth.platforms || []);
+        renderCookieHealth(cookiesHealth.cookies || {}, cookiesHealth.platforms || [], cookiesHealth.qr_platforms || []);
         renderBasicSettings(basicSettings.settings || null);
         renderConfig(config.config || {});
         nasEnabled = Boolean(status.nas_enabled);
@@ -1451,6 +1625,11 @@ document.getElementById('import-form').addEventListener('submit', async (event) 
 });
 
 document.getElementById('open-cookie-btn').addEventListener('click', () => openCookieModal());
+document.getElementById('open-qr-cookie-btn').addEventListener('click', () => openQrCookieModal());
+qrPlatformSelect.addEventListener('change', () => startQrSessionForPlatform(qrPlatformSelect.value));
+qrRefreshBtn.addEventListener('click', () => startQrSessionForPlatform(qrPlatformSelect.value));
+qrCloseBtn.addEventListener('click', () => closeQrCookieModal());
+qrCookieModal.addEventListener('click', (e) => { if (e.target === qrCookieModal) closeQrCookieModal(); });
 document.getElementById('cancel-cookie-btn').addEventListener('click', () => cookieModal.classList.remove('show'));
 cookieModal.addEventListener('click', (e) => { if (e.target === cookieModal) cookieModal.classList.remove('show'); });
 document.getElementById('cookie-form').addEventListener('submit', async (event) => {

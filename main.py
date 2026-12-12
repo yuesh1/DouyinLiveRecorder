@@ -941,6 +941,13 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                     url=record_url,
                                     proxy_addr=proxy_address,
                                     cookies=dy_cookie))
+                                if not isinstance(json_data, dict) or not json_data.get('anchor_name'):
+                                    fallback_data = asyncio.run(spider.get_douyin_stream_data(
+                                        url=record_url,
+                                        proxy_addr=proxy_address,
+                                        cookies=dy_cookie))
+                                    if isinstance(fallback_data, dict) and fallback_data.get('anchor_name'):
+                                        json_data = fallback_data
                             else:
                                 json_data = asyncio.run(spider.get_douyin_app_stream_data(
                                     url=record_url,

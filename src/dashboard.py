@@ -38,6 +38,7 @@ from .media_stream import (
     serve_video_file,
     serve_video_thumbnail,
 )
+from .qr_login import QRLoginManager
 from .retention import (
     RetentionPolicy,
     execute_retention_cleanup,
@@ -96,9 +97,38 @@ class DashboardState:
     on_check_now: Callable[[str], bool] | None = None
     test_push_fn: Callable[[], Dict[str, Any]] | None = None
     media_probe: MediaProbeCache = field(default_factory=MediaProbeCache)
+    qr_login: QRLoginManager | None = None
     on_urls_stopped: Callable[[List[str]], None] | None = None
     on_urls_resumed: Callable[[List[str]], None] | None = None
     config_file_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def get_qr_login(self) -> QRLoginManager:
+        if self.qr_login is None:
+            self.qr_login = QRLoginManager(
+                on_cookie_obtained=lambda platform, cookie: self.update_platform_cookie(
+                    {"platform": platform, "cookie": cookie}
+                ),
+                logger=self.logger,
+            )
+        return self.qr_login
+
+    def list_qr_platforms(self) -> List[Dict[str, Any]]:
+        return self.get_qr_login().list_platforms()
+
+    def start_qr_login(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        platform = str(payload.get("platform") or "").strip()
+        return self.get_qr_login().start_session(platform)
+
+    def get_qr_status(self, session_id: str) -> Dict[str, Any]:
+        return self.get_qr_login().get_status(session_id)
+
+    def cancel_qr_login(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        session_id = str(payload.get("session_id") or "").strip()
+        return self.get_qr_login().cancel_session(session_id)
+
+    def close_qr_sessions(self) -> None:
+        if self.qr_login is not None:
+            self.qr_login.close_all()
 
     def read_config(self) -> Dict[str, Dict[str, str]]:
         return read_sanitized_config(self.config_path, self.encoding, self.config_file_lock)
@@ -980,7 +1010,19 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
             return self._json_response({
                 "cookies": health,
                 "platforms": self.state.list_cookie_platforms(),
+                "qr_platforms": self.state.list_qr_platforms(),
             })
+        if parsed.path == "/api/cookies/qr/platforms":
+            return self._json_response({"platforms": self.state.list_qr_platforms()})
+        if parsed.path == "/api/cookies/qr/status":
+            session_id = (query_params.get("session_id", [""])[0] or "").strip()
+            if not session_id:
+                return self._json_response({"error": "缺少 session_id"}, status=400)
+            try:
+                status_data = self.state.get_qr_status(session_id)
+            except KeyError as exc:
+                return self._json_response({"error": str(exc)}, status=404)
+            return self._json_response({"session": status_data})
         if parsed.path == "/api/settings/basic":
             return self._json_response({"settings": self.state.read_basic_settings()})
         if parsed.path == "/api/stats":
@@ -1161,6 +1203,19 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 return self._json_response({"error": str(exc)}, status=400)
             except Exception as exc:
                 return self._json_response({"error": f"推送测试失败: {exc}"}, status=500)
+            return self._json_response({"result": result})
+
+        if parsed.path == "/api/cookies/qr/start":
+            try:
+                session_data = self.state.start_qr_login(payload)
+            except ValueError as exc:
+                return self._json_response({"error": str(exc)}, status=400)
+            except RuntimeError as exc:
+                return self._json_response({"error": str(exc)}, status=503)
+            return self._json_response({"session": session_data})
+
+        if parsed.path == "/api/cookies/qr/cancel":
+            result = self.state.cancel_qr_login(payload)
             return self._json_response({"result": result})
 
         if parsed.path == "/api/retention":
@@ -1360,6 +1415,7 @@ class DashboardServer:
             self.state.logger.info(f"Web控制台已启动: http://{self.host}:{self.port}")
 
     def stop(self):
+        self.state.close_qr_sessions()
         if not self._httpd:
             return
         self._httpd.shutdown()

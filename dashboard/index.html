@@ -96,7 +96,10 @@
     <section id="cookie-health-section" hidden>
         <div class="section-header">
             <h2>Cookie 健康状态与热更新</h2>
-            <button id="open-cookie-btn" class="btn-small" style="background:#8b5cf6;color:white;margin-right:0;">更新 / 添加 Cookie</button>
+            <div class="cookie-header-actions">
+                <button type="button" id="open-qr-cookie-btn" class="btn-small" style="background:#0ea5e9;color:white;margin-right:0;">📱 扫码获取 Cookie</button>
+                <button type="button" id="open-cookie-btn" class="btn-small" style="background:#8b5cf6;color:white;margin-right:0;">手动更新 / 添加 Cookie</button>
+            </div>
         </div>
         <div id="cookie-section-alert" role="status"></div>
         <div id="cookie-health-container" class="table-scroll"></div>
@@ -356,6 +359,38 @@
                 <button type="submit" id="submit-cookie-btn" style="width:auto;padding:8px 18px;">保存并生效</button>
             </div>
         </form>
+    </div>
+</div>
+
+<!-- 扫码获取 Cookie 模态框 -->
+<div id="qr-cookie-modal" class="modal">
+    <div class="modal-content qr-modal-content">
+        <div class="modal-header">扫码登录自动获取 Cookie</div>
+        <p class="muted" style="margin-top:-8px;">使用对应平台手机 App 扫描下方二维码，确认登录后后台将自动提取完整 Cookie 并热写入配置（页面不会暴露明文 Cookie）。</p>
+        <div id="qr-modal-alert"></div>
+        <div style="margin-bottom:12px;">
+            <label for="qr-platform-select">选择扫码平台</label>
+            <select id="qr-platform-select">
+                <option value="抖音直播">抖音直播（内置浏览器扫码）</option>
+                <option value="快手直播">快手直播（官方扫码接口）</option>
+                <option value="B站直播">B站直播（官方扫码接口）</option>
+            </select>
+        </div>
+        <div class="qr-stage">
+            <div id="qr-image-frame" class="qr-image-frame">
+                <div id="qr-placeholder" class="qr-placeholder">正在准备二维码...</div>
+                <img id="qr-login-img" alt="登录二维码" style="display:none;">
+            </div>
+            <div class="qr-status-bar">
+                <span id="qr-status-pill" class="pill">准备中</span>
+                <span id="qr-timer" class="muted"></span>
+            </div>
+            <p id="qr-status-message" class="qr-status-message">正在初始化扫码会话...</p>
+        </div>
+        <div class="modal-footer">
+            <button type="button" id="qr-refresh-btn" style="background:#0ea5e9;width:auto;padding:8px 16px;">🔄 刷新二维码</button>
+            <button type="button" id="qr-close-btn" style="background:var(--muted);width:auto;padding:8px 16px;">关闭</button>
+        </div>
     </div>
 </div>
 

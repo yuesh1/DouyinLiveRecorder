@@ -7,9 +7,9 @@ RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 # 使用国内镜像源加速
 RUN sed -i 's/deb.debian.org/mirrors.tuna.tsinghua.edu.cn/g' /etc/apt/sources.list.d/debian.sources
 
-# 录制和 NAS 云盘分发工具
+# 录制、NAS 云盘分发与扫码登录中文显示所需系统工具
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg nodejs rclone && \
+    apt-get install -y --no-install-recommends ffmpeg nodejs rclone fonts-wqy-zenhei && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
@@ -17,6 +17,15 @@ WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
+
+# 按需安装 Playwright + Chromium（用于抖音网页扫码自动获取 Cookie，平时不启动、零常驻内存）
+ARG INSTALL_PLAYWRIGHT=true
+RUN if [ "$INSTALL_PLAYWRIGHT" = "true" ]; then \
+        pip install --no-cache-dir "playwright>=1.49.0" && \
+        (PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright playwright install --with-deps chromium || \
+         playwright install --with-deps chromium) && \
+        apt-get clean && rm -rf /var/lib/apt/lists/*; \
+    fi
 
 COPY . /app
 
