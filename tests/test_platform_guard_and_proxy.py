@@ -232,6 +232,161 @@ class TestPlatformGuardAndProxyPlugin(unittest.TestCase):
         self.assertEqual(res["anchor_name"], "讲者陈州")
         self.assertFalse(res["is_live"])
 
+    def test_handle_proxy_addr_preserves_socks5_and_http_schemes(self):
+        from src import utils
+
+        self.assertIsNone(utils.handle_proxy_addr(None))
+        self.assertIsNone(utils.handle_proxy_addr("   "))
+        self.assertEqual(utils.handle_proxy_addr("127.0.0.1:7890"), "http://127.0.0.1:7890")
+        self.assertEqual(utils.handle_proxy_addr("http://1.2.3.4:8080"), "http://1.2.3.4:8080")
+        self.assertEqual(utils.handle_proxy_addr("https://1.2.3.4:8443"), "https://1.2.3.4:8443")
+        self.assertEqual(utils.handle_proxy_addr("socks5://1.2.3.4:1080"), "socks5://1.2.3.4:1080")
+        self.assertEqual(
+            utils.handle_proxy_addr("socks5://u:p@1.2.3.4:1080"),
+            "socks5://u:p@1.2.3.4:1080",
+        )
+
+    def test_rotating_pool_decouples_record_proxy_and_strips_cookies(self):
+        static = StaticProxyProvider(
+            proxy_addr_getter=lambda: "http://127.0.0.1:7890",
+            proxy_addr_bak_getter=lambda: None,
+            enable_platforms_getter=lambda: ["tiktok"],
+            extra_platforms_getter=lambda: (),
+        )
+        pool = RotatingListProxyProvider(
+            ["http://10.0.0.1:8080"],
+            target_platforms=["快手直播"],
+            fallback=static,
+        )
+        probe_ks = pool.get_proxy("快手直播", "https://live.kuaishou.com/u/1")
+        self.assertEqual(probe_ks, "http://10.0.0.1:8080")
+        # 录制侧必须分流直连，不得使用动态轮询池节点
+        self.assertIsNone(pool.get_record_proxy("快手直播", "https://live.kuaishou.com/u/1"))
+        self.assertTrue(pool.should_strip_cookies("快手直播", "https://live.kuaishou.com/u/1", probe_ks))
+
+        # 海外静态代理平台（TikTok）保持探测与录制均走静态代理，不剥离 Cookie
+        probe_tk = pool.get_proxy("TikTok直播", "https://www.tiktok.com/@a/live")
+        self.assertEqual(probe_tk, "http://127.0.0.1:7890")
+        self.assertEqual(pool.get_record_proxy("TikTok直播", "https://www.tiktok.com/@a/live"), "http://127.0.0.1:7890")
+        self.assertFalse(pool.should_strip_cookies("TikTok直播", "https://www.tiktok.com/@a/live", probe_tk))
+
+    def test_short_ttl_api_provider_caching_failover_quota_and_redaction(self):
+        from plugins.proxy.short_ttl_api import ShortTTLApiProxyProvider, parse_proxy_api_response
+
+        # 多种返回格式解析验证
+        self.assertEqual(parse_proxy_api_response("14.152.70.40:50103\r\n"), ("http://14.152.70.40:50103", None))
+        self.assertEqual(
+            parse_proxy_api_response("14.152.70.40:50103,280"),
+            ("http://14.152.70.40:50103", 280.0),
+        )
+        self.assertEqual(
+            parse_proxy_api_response("14.152.70.40:50103:alice:pwd123"),
+            ("http://alice:pwd123@14.152.70.40:50103", None),
+        )
+        self.assertEqual(
+            parse_proxy_api_response('{"code":200,"data":{"proxy_list":["1.2.3.4:5678,120"]}}'),
+            ("http://1.2.3.4:5678", 120.0),
+        )
+        with self.assertRaises(RuntimeError):
+            parse_proxy_api_response('{"code":400,"msg":"提取频繁"}')
+
+        static = StaticProxyProvider(
+            proxy_addr_getter=lambda: "http://127.0.0.1:7890",
+            proxy_addr_bak_getter=lambda: None,
+            enable_platforms_getter=lambda: ["tiktok"],
+            extra_platforms_getter=lambda: (),
+        )
+        now = {"t": 1000.0}
+        day = {"d": "2026-12-13"}
+        responses = iter([
+            "14.152.70.40:50103\r\n",
+            "14.152.70.41:50104\r\n",
+            '{"code":400,"msg":"额度不足"}',
+            "14.152.70.42:50105\r\n",
+        ])
+        calls = []
+
+        def fake_fetch(url, timeout):
+            calls.append(url)
+            return next(responses)
+
+        provider = ShortTTLApiProxyProvider(
+            api_url="http://v2.api.juliangip.com/company/dynamic/getips?auto_white=1&trade_no=123456&sign=secret_sig_xyz",
+            target_platforms=["快手直播"],
+            ttl_seconds=240.0,
+            min_fetch_interval_seconds=10.0,
+            api_error_cooldown_seconds=60.0,
+            max_daily_ips=2,
+            fallback=static,
+            fetcher=fake_fetch,
+            clock=lambda: now["t"],
+            date_provider=lambda: day["d"],
+        )
+
+        # 非目标平台不消耗 API 额度
+        self.assertIsNone(provider.get_proxy("抖音直播", "https://live.douyin.com/1"))
+        self.assertEqual(provider.get_proxy("TikTok直播", "https://www.tiktok.com/@a/live"), "http://127.0.0.1:7890")
+        self.assertEqual(len(calls), 0)
+
+        # 首次提取并缓存复用给同平台多个房间
+        p1 = provider.get_proxy("快手直播", "https://live.kuaishou.com/u/room1")
+        self.assertEqual(p1, "http://14.152.70.40:50103")
+        now["t"] += 20.0
+        p1_cached = provider.get_proxy("快手直播", "https://live.kuaishou.com/u/room2")
+        self.assertEqual(p1_cached, p1)
+        self.assertEqual(len(calls), 1)
+        # 录流直连分流 & 探测剥离 Cookie
+        self.assertIsNone(provider.get_record_proxy("快手直播", "https://live.kuaishou.com/u/room1"))
+        self.assertTrue(provider.should_strip_cookies("快手直播", "https://live.kuaishou.com/u/room1", p1))
+
+        # 失败淘汰后，若在最小间隔外会提取新 IP
+        provider.report_failure("快手直播", p1, reason="rate-limited")
+        p2 = provider.get_proxy("快手直播", "https://live.kuaishou.com/u/room1")
+        self.assertEqual(p2, "http://14.152.70.41:50104")
+        self.assertEqual(len(calls), 2)
+
+        # 触发每日安全上限（max_daily_ips=2）后平滑回退直连，不再扣费
+        provider.report_failure("快手直播", p2, reason="err")
+        now["t"] += 20.0
+        self.assertIsNone(provider.get_proxy("快手直播", "https://live.kuaishou.com/u/room1"))
+        self.assertEqual(len(calls), 2)
+
+        # 跨天后每日计数器重置，但若 API 报错则进入 60s 冷却并回退直连
+        day["d"] = "2026-12-14"
+        now["t"] += 20.0
+        self.assertIsNone(provider.get_proxy("快手直播", "https://live.kuaishou.com/u/room1"))
+        self.assertEqual(len(calls), 3)
+        # 冷却期内不重复打 API
+        now["t"] += 15.0
+        self.assertIsNone(provider.get_proxy("快手直播", "https://live.kuaishou.com/u/room1"))
+        self.assertEqual(len(calls), 3)
+        # 冷却结束后恢复正常提取
+        now["t"] += 50.0
+        p3 = provider.get_proxy("快手直播", "https://live.kuaishou.com/u/room1")
+        self.assertEqual(p3, "http://14.152.70.42:50105")
+
+        # 健康快照必须脱敏 trade_no / sign
+        snap = provider.health_snapshot()
+        snap_text = json.dumps(snap, ensure_ascii=False)
+        self.assertNotIn("secret_sig_xyz", snap_text)
+        self.assertNotIn("123456", snap_text)
+
+    def test_load_proxy_provider_auto_loads_short_ttl_api_from_env(self):
+        static = StaticProxyProvider(
+            proxy_addr_getter=lambda: None,
+            proxy_addr_bak_getter=lambda: None,
+            enable_platforms_getter=lambda: (),
+            extra_platforms_getter=lambda: (),
+        )
+        loaded = load_proxy_provider(
+            fallback=static,
+            plugin_spec="",
+            api_url_env="http://example.invalid/getips?sign=abc",
+            pool_platforms_env="快手直播,抖音直播",
+        )
+        self.assertEqual(loaded.name, "short-ttl-api")
+        self.assertIsNone(loaded.get_record_proxy("快手直播", "https://live.kuaishou.com/u/1"))
+
 
 if __name__ == "__main__":
     unittest.main()

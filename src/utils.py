@@ -165,11 +165,13 @@ def check_disk_capacity(file_path: str | Path, show: bool = False) -> float:
 
 def handle_proxy_addr(proxy_addr):
     if proxy_addr:
-        if not proxy_addr.startswith('http'):
-            proxy_addr = 'http://' + proxy_addr
-    else:
-        proxy_addr = None
-    return proxy_addr
+        cleaned = str(proxy_addr).strip()
+        if not cleaned:
+            return None
+        if '://' not in cleaned:
+            cleaned = 'http://' + cleaned
+        return cleaned
+    return None
 
 
 def generate_random_string(length: int) -> str:

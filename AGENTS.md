@@ -21,3 +21,8 @@ Follow the conventional prefixes already in history (`feat:`, `fix:`, `docs:`, `
 
 ## Security & Configuration Tips
 Never commit real cookies, proxy credentials, or webhook URLs; rely on environment variables or ignored overrides. Document new options via comments in `config/config.ini`, and route sensitive proxy or throttling logic through `proxy.py` or helper modules so reviewers can reason about the impact quickly.
+
+## Production Server Sync Constraints (Always Follow)
+- The production Docker container `douyin-live-recorder` runs on SSH host `ubuntu` (Tailscale fallback: `ubuntu-t`), with host config directory `/opt/docker/config/douyin-live-recorder` mounted to `/app/config`, compose directory `/opt/docker/compose/douyin-live-recorder`, and server repo checkout `/home/daniel/projects/DouyinLiveRecorder`.
+- Whenever local `.env` (or runtime environment secret/proxy overrides) is created or updated, **automatically sync local `.env` to the server's mounted config directory** (`/opt/docker/config/douyin-live-recorder/.env`, `chmod 600`) via SSH (`ubuntu`, falling back to `ubuntu-t` if LAN is unreachable) and verify `/app/config/.env` is readable inside the container — never ask the user to copy it manually, and never commit `.env` to Git or bake it into the Docker image.
+- Before restarting or claiming a new `.env` setting is live on the server, check whether the running container image already includes the required code; if the container is behind local commits, proactively remind or help the user sync/rebuild via `update.sh` (or `docker compose up -d --build`).

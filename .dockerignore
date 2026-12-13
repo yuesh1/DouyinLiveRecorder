@@ -2,6 +2,8 @@
 .git
 .gitignore
 .dockerignore
+.env
+config/.env
 README.md
 LICENSE
 downloads/

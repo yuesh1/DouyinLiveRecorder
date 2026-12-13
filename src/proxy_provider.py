@@ -35,7 +35,19 @@ class ProxyProvider(ABC):
 
     @abstractmethod
     def get_proxy(self, platform: str, url: str) -> Optional[str]:
-        """为本次平台检测/录制返回一个代理地址（如 ``http://127.0.0.1:7890``），返回 ``None`` 表示直连。"""
+        """为本次平台状态探测返回一个代理地址（如 ``http://127.0.0.1:7890``），返回 ``None`` 表示直连。"""
+
+    def get_record_proxy(self, platform: str, url: str) -> Optional[str]:
+        """为开播后的音视频流校验与 FFmpeg 录制返回代理地址。
+
+        默认与 ``get_proxy`` 保持一致（兼容旧插件）；短效/轮询动态代理池应重写此方法，
+        对国内平台返回 ``None``（走本机直连），避免短效 IP 过期断流或按流量暴涨。
+        """
+        return self.get_proxy(platform, url)
+
+    def should_strip_cookies(self, platform: str, url: str, proxy_addr: Optional[str]) -> bool:
+        """指示本次探测请求是否应剥离用户登录态 Cookie（防短效动态 IP 导致账号飘 IP/风控）。"""
+        return False
 
     def report_success(self, platform: str, proxy_addr: Optional[str]) -> None:
         """请求成功回调（代理池插件可用于恢复节点健康度）。"""
@@ -114,6 +126,8 @@ class RotatingListProxyProvider(ProxyProvider):
         *,
         target_platforms: Optional[Iterable[str]] = None,
         cooldown_seconds: float = 120.0,
+        strip_cookies: bool = True,
+        use_for_recording: bool = False,
         fallback: Optional[ProxyProvider] = None,
         clock: Callable[[], float] = time.monotonic,
     ):
@@ -122,6 +136,8 @@ class RotatingListProxyProvider(ProxyProvider):
             p.strip().lower() for p in (target_platforms or ()) if p and p.strip()
         }
         self._cooldown_seconds = max(5.0, float(cooldown_seconds))
+        self._strip_cookies = bool(strip_cookies)
+        self._use_for_recording = bool(use_for_recording)
         self._fallback = fallback
         self._clock = clock
         self._lock = threading.Lock()
@@ -152,6 +168,16 @@ class RotatingListProxyProvider(ProxyProvider):
             # 所有节点都在冷却时，回退选冷却最快结束的节点，避免彻底不可用
             best = min(self._proxies, key=lambda p: self._cooldown_until.get(p, 0.0))
             return best
+
+    def get_record_proxy(self, platform: str, url: str) -> Optional[str]:
+        if self._use_for_recording and self._proxies and self._matches_target(platform, url):
+            return self.get_proxy(platform, url)
+        return self._fallback.get_record_proxy(platform, url) if self._fallback else None
+
+    def should_strip_cookies(self, platform: str, url: str, proxy_addr: Optional[str]) -> bool:
+        if not self._strip_cookies or not proxy_addr:
+            return False
+        return self._matches_target(platform, url) and proxy_addr in self._proxies
 
     def report_success(self, platform: str, proxy_addr: Optional[str]) -> None:
         if not proxy_addr:
@@ -219,15 +245,23 @@ def _import_plugin_class(spec: str) -> Any:
     return cls
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off", "否")
+
+
 def load_proxy_provider(
     *,
     fallback: ProxyProvider,
     plugin_spec: Optional[str] = None,
+    api_url_env: Optional[str] = None,
     pool_urls_env: Optional[str] = None,
     pool_platforms_env: Optional[str] = None,
     logger: Any = None,
 ) -> ProxyProvider:
-    """按优先级装配代理提供器：外部插件 > 环境变量代理池 > 默认静态配置。"""
+    """按优先级装配代理提供器：外部插件 > 短效 API 提取池 > 轮询列表代理池 > 默认静态配置。"""
     spec = (plugin_spec if plugin_spec is not None else os.environ.get("PROXY_PROVIDER_PLUGIN", "")).strip()
     if spec:
         try:
@@ -245,6 +279,31 @@ def load_proxy_provider(
             if logger:
                 logger.error(f"加载代理池插件失败 ({spec})，已回退至默认代理配置: {exc}")
 
+    raw_api_url = (api_url_env if api_url_env is not None else os.environ.get("PROXY_API_URL", "")).strip()
+    if raw_api_url:
+        try:
+            default_plugin = Path(__file__).resolve().parent.parent / "plugins" / "proxy" / "short_ttl_api.py"
+            cls = _import_plugin_class(f"{default_plugin}:ShortTTLApiProxyProvider")
+            raw_plats = (
+                pool_platforms_env if pool_platforms_env is not None else os.environ.get("PROXY_POOL_PLATFORMS", "")
+            ).strip()
+            plats = [p.strip() for p in raw_plats.replace("，", ",").split(",") if p.strip()]
+            instance = cls(
+                api_url=raw_api_url,
+                target_platforms=plats or None,
+                fallback=fallback,
+                logger=logger,
+            )
+            if logger:
+                logger.info(
+                    f"已启用短效 API 动态代理池: 目标平台={plats or ['全部']}, "
+                    f"TTL={getattr(instance, '_ttl_seconds', '?')}s, 录流直连分流=开启"
+                )
+            return instance
+        except Exception as exc:
+            if logger:
+                logger.error(f"初始化短效 API 代理池失败，已回退至默认代理配置: {exc}")
+
     raw_pool = (pool_urls_env if pool_urls_env is not None else os.environ.get("PROXY_POOL_URLS", "")).strip()
     if raw_pool:
         urls = [item.strip() for item in raw_pool.replace("\n", ",").replace("，", ",").split(",") if item.strip()]
@@ -253,7 +312,13 @@ def load_proxy_provider(
         ).strip()
         plats = [p.strip() for p in raw_plats.replace("，", ",").split(",") if p.strip()]
         if urls:
-            provider = RotatingListProxyProvider(urls, target_platforms=plats or None, fallback=fallback)
+            provider = RotatingListProxyProvider(
+                urls,
+                target_platforms=plats or None,
+                strip_cookies=_env_flag("PROXY_POOL_STRIP_COOKIES", True),
+                use_for_recording=_env_flag("PROXY_POOL_USE_FOR_RECORDING", False),
+                fallback=fallback,
+            )
             if logger:
                 logger.info(
                     f"已启用内置轮询代理池: 节点数={len(urls)}, 目标平台={plats or ['全部']}"

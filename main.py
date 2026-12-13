@@ -80,6 +80,32 @@ nas_restart_at: float | None = None
 shutdown_coordinator = ShutdownCoordinator()
 lifecycle = RoomLifecycleController()
 room_health = RoomHealthTracker()
+def _load_local_dotenv() -> None:
+    """轻量加载项目根目录或 config/ 下的 .env（不覆盖已存在的系统/容器环境变量）。"""
+    base_dir = Path(__file__).resolve().parent
+    for env_path in (base_dir / ".env", base_dir / "config" / ".env"):
+        if not env_path.is_file():
+            continue
+        try:
+            for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                if key:
+                    os.environ.setdefault(key, val)
+        except OSError:
+            continue
+
+
+_load_local_dotenv()
+
 platform_limiter = PlatformRateLimiter()
 proxy_provider = load_proxy_provider(
     fallback=StaticProxyProvider(
@@ -944,14 +970,18 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
             record_quality = get_quality_code(record_quality_zh)
             platform = detect_platform(record_url)
             live_domain = '/'.join(record_url.split('/')[0:3])
-            proxy_address = proxy_provider.get_proxy(platform, record_url)
+            proxy_address = None
+            record_proxy = None
+            strip_probe_cookie = False
 
             # print(f'\r代理地址:{proxy_address}')
             # print(f'\r全局代理:{global_proxy}')
             while True:
                 slot_token = None
+                proxy_address = None
+                record_proxy = None
+                strip_probe_cookie = False
                 try:
-                    proxy_address = proxy_provider.get_proxy(platform, record_url)
                     slot_token = platform_limiter.acquire(
                         platform,
                         wait_fn=lambda sec: lifecycle.sleep_or_stop(record_url, sec),
@@ -965,29 +995,62 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                     if slot_token is None:
                         clear_record_info(f'序号{count_variable} {anchor_name or record_url}', record_url)
                         return
+                    proxy_address = proxy_provider.get_proxy(platform, record_url)
+                    record_proxy = proxy_provider.get_record_proxy(platform, record_url)
+                    strip_probe_cookie = proxy_provider.should_strip_cookies(platform, record_url, proxy_address)
                     port_info = []
                     if record_url.find("douyin.com/") > -1:
                         platform = '抖音直播'
+                        effective_dy_cookie = None if strip_probe_cookie else dy_cookie
                         with semaphore:
                             if 'v.douyin.com' not in record_url and '/user/' not in record_url:
-                                json_data = asyncio.run(spider.get_douyin_web_stream_data(
-                                    url=record_url,
-                                    proxy_addr=proxy_address,
-                                    cookies=dy_cookie))
-                                if not isinstance(json_data, dict) or not json_data.get('anchor_name'):
-                                    fallback_data = asyncio.run(spider.get_douyin_stream_data(
+                                if strip_probe_cookie:
+                                    # 走短效动态代理时剥离登录态 Cookie，直接走匿名页面/App 探测，防账号飘 IP
+                                    json_data = asyncio.run(spider.get_douyin_stream_data(
                                         url=record_url,
                                         proxy_addr=proxy_address,
-                                        cookies=dy_cookie))
-                                    if isinstance(fallback_data, dict) and fallback_data.get('anchor_name'):
-                                        json_data = fallback_data
+                                        cookies=None))
+                                else:
+                                    json_data = asyncio.run(spider.get_douyin_web_stream_data(
+                                        url=record_url,
+                                        proxy_addr=proxy_address,
+                                        cookies=effective_dy_cookie))
+                                    if not isinstance(json_data, dict) or not json_data.get('anchor_name'):
+                                        fallback_data = asyncio.run(spider.get_douyin_stream_data(
+                                            url=record_url,
+                                            proxy_addr=proxy_address,
+                                            cookies=effective_dy_cookie))
+                                        if isinstance(fallback_data, dict) and fallback_data.get('anchor_name'):
+                                            json_data = fallback_data
                             else:
                                 json_data = asyncio.run(spider.get_douyin_app_stream_data(
                                     url=record_url,
                                     proxy_addr=proxy_address,
-                                    cookies=dy_cookie))
+                                    cookies=effective_dy_cookie))
                             port_info = asyncio.run(
-                                stream.get_douyin_stream_url(json_data, record_quality, proxy_address))
+                                stream.get_douyin_stream_url(json_data, record_quality, record_proxy))
+                            # 两阶段分离：短效代理探测到开播后，若用户配置了 Cookie，由录制侧固定 IP 补拉一次原画流
+                            if strip_probe_cookie and port_info.get('is_live') and dy_cookie:
+                                try:
+                                    if 'v.douyin.com' not in record_url and '/user/' not in record_url:
+                                        direct_json = asyncio.run(spider.get_douyin_web_stream_data(
+                                            url=record_url,
+                                            proxy_addr=record_proxy,
+                                            cookies=dy_cookie))
+                                    else:
+                                        direct_json = asyncio.run(spider.get_douyin_app_stream_data(
+                                            url=record_url,
+                                            proxy_addr=record_proxy,
+                                            cookies=dy_cookie))
+                                    if isinstance(direct_json, dict) and direct_json.get('anchor_name'):
+                                        direct_port = asyncio.run(
+                                            stream.get_douyin_stream_url(direct_json, record_quality, record_proxy))
+                                        if direct_port.get('is_live') and (
+                                            direct_port.get('flv_url') or direct_port.get('m3u8_url')
+                                        ):
+                                            port_info = direct_port
+                                except Exception as _dy_direct_exc:
+                                    logger.debug(f"抖音开播固定 IP 补拉原画流回退至探测结果: {_dy_direct_exc}")
 
                     elif record_url.find("https://www.tiktok.com/") > -1:
                         platform = 'TikTok直播'
@@ -998,65 +1061,75 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                     proxy_addr=proxy_address,
                                     cookies=tiktok_cookie))
                                 port_info = asyncio.run(
-                                    stream.get_tiktok_stream_url(json_data, record_quality, proxy_address))
+                                    stream.get_tiktok_stream_url(json_data, record_quality, record_proxy))
                             else:
                                 logger.error("错误信息: 网络异常，请检查网络是否能正常访问TikTok平台")
 
                     elif record_url.find("https://live.kuaishou.com/") > -1:
                         platform = '快手直播'
+                        effective_ks_cookie = None if strip_probe_cookie else ks_cookie
                         with semaphore:
                             json_data = asyncio.run(spider.get_kuaishou_stream_data(
                                 url=record_url,
                                 proxy_addr=proxy_address,
-                                cookies=ks_cookie))
+                                cookies=effective_ks_cookie))
                             port_info = asyncio.run(stream.get_kuaishou_stream_url(json_data, record_quality))
 
                     elif record_url.find("https://www.huya.com/") > -1:
                         platform = '虎牙直播'
+                        effective_hy_cookie = None if strip_probe_cookie else hy_cookie
                         with semaphore:
                             if record_quality not in ['OD', 'BD', 'UHD']:
                                 json_data = asyncio.run(spider.get_huya_stream_data(
                                     url=record_url,
                                     proxy_addr=proxy_address,
-                                    cookies=hy_cookie))
+                                    cookies=effective_hy_cookie))
                                 port_info = asyncio.run(stream.get_huya_stream_url(json_data, record_quality))
                             else:
                                 port_info = asyncio.run(spider.get_huya_app_stream_url(
                                     url=record_url,
                                     proxy_addr=proxy_address,
-                                    cookies=hy_cookie
+                                    cookies=effective_hy_cookie
                                 ))
 
                     elif record_url.find("https://www.douyu.com/") > -1:
                         platform = '斗鱼直播'
+                        effective_douyu_cookie = None if strip_probe_cookie else douyu_cookie
                         with semaphore:
                             json_data = asyncio.run(spider.get_douyu_info_data(
-                                url=record_url, proxy_addr=proxy_address, cookies=douyu_cookie))
+                                url=record_url, proxy_addr=proxy_address, cookies=effective_douyu_cookie))
                             port_info = asyncio.run(stream.get_douyu_stream_url(
-                                json_data, video_quality=record_quality, cookies=douyu_cookie, proxy_addr=proxy_address
+                                json_data, video_quality=record_quality, cookies=effective_douyu_cookie, proxy_addr=proxy_address
                             ))
 
                     elif record_url.find("https://www.yy.com/") > -1:
                         platform = 'YY直播'
+                        effective_yy_cookie = None if strip_probe_cookie else yy_cookie
                         with semaphore:
                             json_data = asyncio.run(spider.get_yy_stream_data(
-                                url=record_url, proxy_addr=proxy_address, cookies=yy_cookie))
+                                url=record_url, proxy_addr=proxy_address, cookies=effective_yy_cookie))
                             port_info = asyncio.run(stream.get_yy_stream_url(json_data))
 
                     elif record_url.find("https://live.bilibili.com/") > -1:
                         platform = 'B站直播'
+                        effective_bili_cookie = None if strip_probe_cookie else bili_cookie
                         with semaphore:
                             json_data = asyncio.run(spider.get_bilibili_room_info(
-                                url=record_url, proxy_addr=proxy_address, cookies=bili_cookie))
+                                url=record_url, proxy_addr=proxy_address, cookies=effective_bili_cookie))
                             port_info = asyncio.run(stream.get_bilibili_stream_url(
-                                json_data, video_quality=record_quality, cookies=bili_cookie, proxy_addr=proxy_address))
+                                json_data,
+                                video_quality=record_quality,
+                                cookies=bili_cookie if (strip_probe_cookie and json_data.get('live_status')) else effective_bili_cookie,
+                                proxy_addr=record_proxy if (strip_probe_cookie and json_data.get('live_status')) else proxy_address,
+                            ))
 
                     elif record_url.find("http://xhslink.com/") > -1 or \
                             record_url.find("https://www.xiaohongshu.com/") > -1:
                         platform = '小红书直播'
+                        effective_xhs_cookie = None if strip_probe_cookie else xhs_cookie
                         with semaphore:
                             port_info = asyncio.run(spider.get_xhs_stream_url(
-                                record_url, proxy_addr=proxy_address, cookies=xhs_cookie))
+                                record_url, proxy_addr=proxy_address, cookies=effective_xhs_cookie))
                             retry += 1
 
                     elif record_url.find("www.bigo.tv/") > -1 or record_url.find("slink.bigovideo.tv/") > -1:
@@ -1458,7 +1531,8 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                         print(f'序号{count_variable} 网址内容获取失败,进行重试中...获取失败的地址是:{url_data}')
                         platform_limiter.record_failure(platform)
                         proxy_provider.report_failure(platform, proxy_address, reason="未获取到直播间信息")
-                        cookie_monitor.record_outcome(platform, failed=True, error_hint="未获取到直播间信息")
+                        if not strip_probe_cookie:
+                            cookie_monitor.record_outcome(platform, failed=True, error_hint="未获取到直播间信息")
                         room_health.record_check(record_url, state="error", platform=platform, error="未获取到直播间信息")
                         with max_request_lock:
                             error_count += 1
@@ -1466,7 +1540,8 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                     else:
                         platform_limiter.record_success(platform)
                         proxy_provider.report_success(platform, proxy_address)
-                        cookie_monitor.record_outcome(platform, failed=False)
+                        if not strip_probe_cookie:
+                            cookie_monitor.record_outcome(platform, failed=False)
                         room_health.record_check(
                             record_url,
                             state="live" if port_info.get("is_live") else "offline",
@@ -1634,9 +1709,9 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                     ffmpeg_command.insert(11, "-headers")
                                     ffmpeg_command.insert(12, headers)
 
-                                if proxy_address:
+                                if record_proxy:
                                     ffmpeg_command.insert(1, "-http_proxy")
-                                    ffmpeg_command.insert(2, proxy_address)
+                                    ffmpeg_command.insert(2, record_proxy)
 
                                 session_details = {
                                     "record_url": record_url,
@@ -2054,7 +2129,8 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                     platform_limiter.record_failure(platform)
                     proxy_provider.report_failure(platform, proxy_address, reason=str(e))
                     logger.error(f"错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
-                    cookie_monitor.record_outcome(platform, failed=True, error_hint=str(e))
+                    if not strip_probe_cookie:
+                        cookie_monitor.record_outcome(platform, failed=True, error_hint=str(e))
                     room_health.record_check(record_url, state="error", platform=platform, error=str(e))
                     with max_request_lock:
                         error_count += 1

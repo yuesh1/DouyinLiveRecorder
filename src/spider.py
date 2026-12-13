@@ -341,8 +341,8 @@ async def get_kuaishou_stream_data(url: str, proxy_addr: OptionalStr = None, coo
     if cookies:
         headers['Cookie'] = cookies
 
-    # 优先通过轻量 JSON 接口探测开播状态与主播名，未开播时完全绕开高风控 SSR HTML 页面
-    if '/u/' in url:
+    # 优先通过轻量 JSON 接口探测开播状态与主播名（需带 Cookie/did 才返回 result=1），未开播时完全绕开高风控 SSR HTML 页面
+    if '/u/' in url and cookies:
         principal_id = url.split('/u/', 1)[1].split('?', 1)[0].strip().strip('/')
         if principal_id:
             try:

@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import asyncio
 import httpx
 from typing import Dict, Any
 from .. import utils
@@ -26,12 +27,23 @@ async def async_req(
         headers = {}
     try:
         proxy_addr = utils.handle_proxy_addr(proxy_addr)
-        if data or json_data:
-            async with httpx.AsyncClient(proxy=proxy_addr, timeout=timeout, verify=verify, http2=http2) as client:
-                response = await client.post(url, data=data, json=json_data, headers=headers)
-        else:
-            async with httpx.AsyncClient(proxy=proxy_addr, timeout=timeout, verify=verify, http2=http2) as client:
-                response = await client.get(url, headers=headers, follow_redirects=True)
+        client_kwargs: Dict[str, Any] = {
+            "proxy": proxy_addr,
+            "timeout": timeout,
+            "verify": verify,
+            "http2": http2,
+        }
+        if proxy_addr:
+            client_kwargs["trust_env"] = False
+        hard_timeout = max(float(timeout) + 3.0, 5.0)
+
+        async def _do_request():
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                if data or json_data:
+                    return await client.post(url, data=data, json=json_data, headers=headers)
+                return await client.get(url, headers=headers, follow_redirects=True)
+
+        response = await asyncio.wait_for(_do_request(), timeout=hard_timeout)
 
         if redirect_url:
             return str(response.url)
@@ -51,9 +63,21 @@ async def get_response_status(url: str, proxy_addr: OptionalStr = None, headers:
 
     try:
         proxy_addr = utils.handle_proxy_addr(proxy_addr)
-        async with httpx.AsyncClient(proxy=proxy_addr, timeout=timeout, verify=verify) as client:
-            response = await client.head(url, headers=headers, follow_redirects=True)
-            return response.status_code == 200
+        client_kwargs: Dict[str, Any] = {
+            "proxy": proxy_addr,
+            "timeout": timeout,
+            "verify": verify,
+        }
+        if proxy_addr:
+            client_kwargs["trust_env"] = False
+        hard_timeout = max(float(timeout) + 3.0, 5.0)
+
+        async def _do_head():
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                return await client.head(url, headers=headers, follow_redirects=True)
+
+        response = await asyncio.wait_for(_do_head(), timeout=hard_timeout)
+        return response.status_code == 200
     except Exception as e:
         print(e)
     return False
