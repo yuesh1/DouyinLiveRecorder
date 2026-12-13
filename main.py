@@ -81,7 +81,7 @@ shutdown_coordinator = ShutdownCoordinator()
 lifecycle = RoomLifecycleController()
 room_health = RoomHealthTracker()
 def _load_local_dotenv() -> None:
-    """轻量加载项目根目录或 config/ 下的 .env（不覆盖已存在的系统/容器环境变量）。"""
+    """轻量加载项目根目录或 config/ 下的 .env（仅在环境变量未设置或为空字符串时填充）。"""
     base_dir = Path(__file__).resolve().parent
     for env_path in (base_dir / ".env", base_dir / "config" / ".env"):
         if not env_path.is_file():
@@ -98,8 +98,8 @@ def _load_local_dotenv() -> None:
                 val = val.strip()
                 if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
                     val = val[1:-1]
-                if key:
-                    os.environ.setdefault(key, val)
+                if key and not os.environ.get(key, "").strip():
+                    os.environ[key] = val
         except OSError:
             continue
 
