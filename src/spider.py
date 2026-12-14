@@ -330,6 +330,33 @@ async def get_tiktok_stream_data(url: str, proxy_addr: OptionalStr = None, cooki
             return json_data
 
 
+def _extract_kuaishou_representations(play_urls) -> list[dict]:
+    """Extract valid representation dicts (with non-empty url) from Kuaishou playUrls."""
+    candidates = []
+    if isinstance(play_urls, dict):
+        for key in ('h264', 'hevc'):
+            val = play_urls.get(key)
+            if isinstance(val, dict):
+                candidates.append(val)
+        for key, val in play_urls.items():
+            if key not in ('h264', 'hevc') and isinstance(val, dict):
+                candidates.append(val)
+    elif isinstance(play_urls, list):
+        candidates = [item for item in play_urls if isinstance(item, dict)]
+
+    for item in candidates:
+        adaptation = item.get('adaptationSet')
+        if not isinstance(adaptation, dict):
+            continue
+        reps = adaptation.get('representation')
+        if not isinstance(reps, list):
+            continue
+        valid_reps = [r for r in reps if isinstance(r, dict) and r.get('url')]
+        if valid_reps:
+            return valid_reps
+    return []
+
+
 @trace_error_decorator
 async def get_kuaishou_stream_data(url: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None) -> dict:
     headers = {
@@ -366,34 +393,25 @@ async def get_kuaishou_stream_data(url: str, proxy_addr: OptionalStr = None, coo
                                     break
                     if not anchor_name:
                         anchor_name = principal_id
-                    is_living = bool(live_obj.get('living') or live_author.get('living'))
+
+                    # 注意：快手 profile/public 在开播时 live.living 与 author.living 仍常返回 false，
+                    # 真正可靠的开播信号是 playUrls 中存在有效流地址或 live.id 非空。
+                    reps = _extract_kuaishou_representations(live_obj.get('playUrls'))
+                    if reps:
+                        return {
+                            "type": 2,
+                            "anchor_name": anchor_name,
+                            "is_live": True,
+                            "flv_url_list": reps,
+                        }
+
+                    is_living = bool(live_obj.get('id') or live_obj.get('living') or live_author.get('living'))
                     if not is_living:
                         return {
                             "type": 2,
                             "anchor_name": anchor_name,
                             "is_live": False,
                         }
-                    # 开播时若 profile 接口已直接返回可用 playUrls 则直接使用，否则继续拉取直播页
-                    live_play_urls = live_obj.get('playUrls')
-                    if isinstance(live_play_urls, dict) and isinstance(live_play_urls.get('h264'), dict):
-                        reps = (live_play_urls['h264'].get('adaptationSet') or {}).get('representation')
-                        if reps:
-                            return {
-                                "type": 2,
-                                "anchor_name": anchor_name,
-                                "is_live": True,
-                                "flv_url_list": reps,
-                            }
-                    elif isinstance(live_play_urls, list) and live_play_urls:
-                        first_set = live_play_urls[0] if isinstance(live_play_urls[0], dict) else {}
-                        reps = (first_set.get('adaptationSet') or {}).get('representation')
-                        if reps:
-                            return {
-                                "type": 2,
-                                "anchor_name": anchor_name,
-                                "is_live": True,
-                                "flv_url_list": reps,
-                            }
             except Exception as e:
                 logger.debug(f"快手 profile/public 轻量探测回退至页面解析 ({url}): {e}")
 
