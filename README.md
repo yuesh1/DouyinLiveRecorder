@@ -206,9 +206,9 @@ When enabled (`[Web控制台]` in [config/config.ini](config/config.ini)), the d
 | `GET` | `/api/cookies/health` | Per-platform Cookie health status (never exposes raw cookie strings) |
 | `GET` | `/api/config` | Sanitized config overview (secrets redacted; hidden in NAS settings mode) |
 | `GET` | `/api/rooms` | List rooms from `URL_config.ini` |
-| `POST` | `/api/rooms` | Add a room (`url`, optional `anchor`, `quality`) |
+| `POST` | `/api/rooms` | Add a room (`url`, optional `anchor`, `ip`, `quality`) |
 | `POST` | `/api/rooms/toggle` | Pause or resume a room |
-| `POST` | `/api/rooms/update` | Update a room's anchor name or quality |
+| `POST` | `/api/rooms/update` | Update a room's anchor name, IP group, or quality |
 | `DELETE` | `/api/rooms` | Remove a room |
 | `DELETE` | `/api/rooms/batch` | Batch-delete multiple rooms |
 | `GET` | `/api/recordings` | List recorded media files |
@@ -226,16 +226,16 @@ When enabled (`[Web控制台]` in [config/config.ini](config/config.ini)), the d
 ## Configuration & Environment Variables
 
 ### Room List (`config/URL_config.ini`)
-One room per line. Prefix a line with `#` to pause monitoring without removing it. Optionally specify per-room quality and anchor name:
+One room per line. Prefix a line with `#` to pause monitoring without removing it. Optionally specify per-room quality, anchor name, and IP group (`IP:` defaults to the anchor name when omitted; rooms sharing the same `IP` across platforms or alt accounts archive into the same `<IP>/` folder):
 
 ```text
 https://live.douyin.com/745964462470
-超清,https://live.kuaishou.com/u/yall1102,主播: ExampleAnchor
+超清,https://live.kuaishou.com/u/yall1102,主播: ExampleAnchorKS,IP: ExampleIP
 # https://live.bilibili.com/320
 ```
 
 ### Main Config (`config/config.ini`)
-- `[录制设置]` — Output path, folder structure, format (**`ts` is strongly recommended** to prevent file corruption on unexpected shutdowns), segmentation, auto `.mp4` remux, H.264 re-encoding, disk space redline threshold, proxy settings, loop interval.
+- `[录制设置]` — Output path, folder structure (`保存目录结构(ip优先/平台优先) = ip优先` by default, organizing files as `<IP>/<platform>/` with normalized folders `抖音` / `快手` / `小红书` / `视频号` for IP-level distribution; can be switched back to `平台优先`), format (**`ts` is strongly recommended** to prevent file corruption on unexpected shutdowns), segmentation, auto `.mp4` remux, H.264 re-encoding, disk space redline threshold, proxy settings, loop interval.
 - `[推送配置]` — Notification channels (`微信|钉钉|tg|邮箱|bark|ntfy|pushplus`) and custom templates (also receives disk redline & Cookie health transition alerts).
 - `[WebDAV]` — Auto-upload finished files to WebDAV (automatically disabled in NAS archive mode).
 - `[Web控制台]` — Enable/disable dashboard, listen host/port, and optional login username/password (disabled when password is empty).

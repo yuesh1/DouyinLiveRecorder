@@ -117,12 +117,12 @@
                     </div>
                 </section>
 
-                <!-- 监控列表（全宽按平台分组） -->
+                <!-- 监控列表（全宽支持按 IP / 按平台分组） -->
                 <section class="panel">
                     <div class="panel-header">
                         <div>
                             <h2>监控直播间</h2>
-                            <p class="panel-desc">同平台自动串行错峰检测；支持按平台分组、按状态筛选与批量操作</p>
+                            <p class="panel-desc">同平台自动串行错峰检测；支持按所属 IP 或平台分组管理，归档目录自动按 &lt;IP&gt;/&lt;平台&gt;/ 归类</p>
                         </div>
                         <div class="panel-header-actions">
                             <span id="selected-count" class="muted"></span>
@@ -137,7 +137,7 @@
                     <div id="form-alert"></div>
 
                     <div class="filter-bar">
-                        <input id="room-search" type="search" class="filter-input" placeholder="搜索主播、平台或链接...">
+                        <input id="room-search" type="search" class="filter-input" placeholder="搜索 IP、主播、平台或链接...">
                         <select id="room-platform-filter" class="filter-select">
                             <option value="all">全部平台</option>
                         </select>
@@ -148,10 +148,11 @@
                             <option value="paused">已暂停</option>
                             <option value="error">检测异常</option>
                         </select>
-                        <label class="toggle-chip">
-                            <input id="room-group-by-platform" type="checkbox" class="checkbox" checked>
-                            <span>按平台分组</span>
-                        </label>
+                        <select id="room-group-mode" class="filter-select" aria-label="分组方式">
+                            <option value="ip" selected>按 IP 分组</option>
+                            <option value="platform">按平台分组</option>
+                            <option value="flat">平铺列表</option>
+                        </select>
                     </div>
 
                     <div id="rooms-container">
@@ -201,7 +202,7 @@
                     </div>
                     <div id="recordings-alert" role="status"></div>
                     <div class="filter-bar">
-                        <input id="rec-search" type="search" class="filter-input" placeholder="按主播、平台或文件名搜索...">
+                        <input id="rec-search" type="search" class="filter-input" placeholder="按 IP、主播、平台或文件名搜索...">
                         <select id="rec-ext-filter" class="filter-select">
                             <option value="all">全部格式</option>
                             <option value="mp4">MP4</option>
@@ -347,6 +348,13 @@
                                 <label for="bs-max-threads">网络并发线程数</label>
                                 <input id="bs-max-threads" type="number" min="1" max="20" step="1" required>
                             </div>
+                            <div class="field">
+                                <label for="bs-folder-layout">保存目录结构</label>
+                                <select id="bs-folder-layout">
+                                    <option value="ip_first">IP 优先（&lt;IP&gt;/&lt;平台&gt;/）</option>
+                                    <option value="platform_first">平台优先（&lt;平台&gt;/&lt;主播&gt;/）</option>
+                                </select>
+                            </div>
                             <div class="field field-span-2">
                                 <label for="bs-push-channels">推送渠道（可选：server酱|微信|钉钉|tg|邮箱|bark|ntfy|pushplus）</label>
                                 <input id="bs-push-channels" type="text" placeholder="留空表示关闭推送，例如：server酱">
@@ -357,6 +365,7 @@
                             </div>
                         </div>
                         <div class="checkbox-row">
+                            <label><input id="bs-folder-by-time" type="checkbox" class="checkbox"> 按日期分子目录 (YYYY-MM-DD)</label>
                             <label><input id="bs-split-enabled" type="checkbox" class="checkbox"> 开启分段录制</label>
                             <label><input id="bs-convert-mp4" type="checkbox" class="checkbox"> 录完自动转 MP4</label>
                             <label><input id="bs-push-start" type="checkbox" class="checkbox"> 开播推送</label>
@@ -471,6 +480,11 @@
                 <input id="room-anchor" type="text" placeholder="留空将自动使用直播间主播名">
             </div>
             <div class="field">
+                <label for="room-ip">所属 IP（可选，留空默认使用主播名）</label>
+                <input id="room-ip" type="text" list="ip-suggestions" placeholder="例如：罗天行（同 IP 跨平台或大小号填一致即可）">
+                <div id="room-path-preview" class="field-hint mono"></div>
+            </div>
+            <div class="field">
                 <label for="room-quality">录制画质</label>
                 <select id="room-quality">
                     <option value="原画">原画</option>
@@ -507,8 +521,12 @@
                 </select>
             </div>
             <div class="field">
-                <label for="import-text">直播间列表（每行一条，支持纯链接或「画质,链接,主播: 名称」）</label>
-                <textarea id="import-text" rows="8" placeholder="https://live.douyin.com/123456&#10;原画,https://live.bilibili.com/320,主播: 示例主播" required></textarea>
+                <label for="import-ip">统一所属 IP（可选，行内未写 IP 时自动归入该 IP）</label>
+                <input id="import-ip" type="text" list="ip-suggestions" placeholder="例如：罗天行（批量导入同一 IP 多平台账号时填写）">
+            </div>
+            <div class="field">
+                <label for="import-text">直播间列表（每行一条，支持纯链接或「画质,链接,主播: 名称,IP: 所属IP」）</label>
+                <textarea id="import-text" rows="8" placeholder="https://live.douyin.com/123456&#10;原画,https://live.douyin.com/Givemeface,主播: 罗天行-给个面子,IP: 罗天行&#10;原画,https://live.kuaishou.com/u/demo,主播: 罗天行快手,IP: 罗天行" required></textarea>
             </div>
             <div class="modal-footer">
                 <button type="button" id="cancel-import-btn" class="btn-ghost">取消</button>
@@ -585,6 +603,11 @@
                 <input id="edit-anchor" type="text" required>
             </div>
             <div class="field">
+                <label for="edit-ip">所属 IP（可选，留空默认使用主播名）</label>
+                <input id="edit-ip" type="text" list="ip-suggestions" placeholder="留空则默认使用主播昵称作为 IP 文件夹名">
+                <div id="edit-path-preview" class="field-hint mono"></div>
+            </div>
+            <div class="field">
                 <label for="edit-quality">录制画质</label>
                 <select id="edit-quality">
                     <option value="原画">原画</option>
@@ -638,6 +661,7 @@
     </div>
 </div>
 
+<datalist id="ip-suggestions"></datalist>
 <script src="/app.js" defer></script>
 </body>
 </html>

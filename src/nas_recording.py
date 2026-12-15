@@ -16,6 +16,7 @@ def finalize_native_recording(
     platform: str,
     anchor: str,
     *,
+    ip: str | None = None,
     to_mp4: bool,
     to_h264: bool,
     delete_original: bool,
@@ -45,7 +46,7 @@ def finalize_native_recording(
                     check=True,
                 )
                 temporary.replace(finished)
-            archive.publish(finished, platform, anchor)
+            archive.publish(finished, platform, anchor, ip=ip)
             if delete_original and finished != source:
                 source.unlink()
         except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.CalledProcessError) as exc:

@@ -206,9 +206,9 @@ docker compose up -d --build
 | `GET` | `/api/cookies/health` | 各已配置平台 Cookie 健康快照（绝不暴露原始 Cookie） |
 | `GET` | `/api/config` | 脱敏后的配置概览（敏感字段自动过滤；NAS 设置模式下隐藏） |
 | `GET` | `/api/rooms` | 获取 `URL_config.ini` 中的直播间列表 |
-| `POST` | `/api/rooms` | 新增直播间（`url`、可选 `anchor` 与 `quality`） |
+| `POST` | `/api/rooms` | 新增直播间（`url`、可选 `anchor`、`ip` 与 `quality`） |
 | `POST` | `/api/rooms/toggle` | 暂停或恢复直播间监控 |
-| `POST` | `/api/rooms/update` | 编辑直播间主播昵称或画质 |
+| `POST` | `/api/rooms/update` | 编辑直播间主播昵称、所属 IP 或画质 |
 | `DELETE` | `/api/rooms` | 删除单个直播间 |
 | `DELETE` | `/api/rooms/batch` | 批量删除多个直播间 |
 | `GET` | `/api/recordings` | 获取已录制的媒体文件列表 |
@@ -226,16 +226,16 @@ docker compose up -d --build
 ## 配置与环境变量说明
 
 ### 直播间列表（`config/URL_config.ini`）
-每行填写一个直播间地址；行首加 `#` 可暂停监控且保留记录；可按需在前后指定画质与主播名：
+每行填写一个直播间地址；行首加 `#` 可暂停监控且保留记录；可按需指定画质、主播名与所属 IP（未填 `IP` 时默认使用主播名；同 IP 跨平台或同平台大小号填写一致的 `IP` 即可归入同一 `<IP>/` 目录）：
 
 ```text
 https://live.douyin.com/745964462470
-超清,https://live.kuaishou.com/u/yall1102,主播: 示例主播
+超清,https://live.kuaishou.com/u/yall1102,主播: 示例主播快手号,IP: 示例IP
 # https://live.bilibili.com/320
 ```
 
 ### 主配置文件（`config/config.ini`）
-- `[录制设置]`：保存路径、目录分类方式、视频格式（**强烈推荐使用 `ts`**，避免异常中断损坏文件）、分段录制、自动转 `mp4` / H.264、磁盘剩余空间红线阈值、代理与循环间隔。
+- `[录制设置]`：保存路径、目录结构（默认 `保存目录结构(ip优先/平台优先) = ip优先`，按 `<IP>/<平台>/` 存储，核心平台映射为 `抖音` / `快手` / `小红书` / `视频号`，便于按 IP 文件夹同步分发；也可切换回 `平台优先`）、视频格式（**强烈推荐使用 `ts`**，避免异常中断损坏文件）、分段录制、自动转 `mp4` / H.264、磁盘剩余空间红线阈值、代理与循环间隔。
 - `[推送配置]`：通知渠道（`微信|钉钉|tg|邮箱|bark|ntfy|pushplus`）及自定义消息模板（同时接收磁盘红线与 Cookie 健康状态跃迁告警）。
 - `[WebDAV]`：录制完成后自动上传至 WebDAV（启用 NAS 归档模式时会自动禁用）。
 - `[Web控制台]`：控制台开关、监听地址与端口，以及可选登录用户名/密码（密码留空时不启用鉴权）。

@@ -47,6 +47,14 @@ from .retention import (
     read_retention_policy,
     save_retention_policy,
 )
+from .storage_layout import (
+    format_room_line,
+    normalize_platform_folder,
+    parse_recording_path,
+    parse_room_line,
+    resolve_effective_ip,
+    validate_ip_name,
+)
 
 if TYPE_CHECKING:
     from .cookie_health import CookieHealthMonitor
@@ -143,6 +151,7 @@ class DashboardState:
 
     def _parse_rooms_from_lines(self, lines: List[str]) -> List[Dict[str, Any]]:
         rooms: List[Dict[str, Any]] = []
+        default_quality = self.default_quality_getter() or "原画"
         for idx, raw_line in enumerate(lines, start=1):
             stripped = raw_line.strip()
             if not stripped:
@@ -151,15 +160,24 @@ class DashboardState:
             clean_line = stripped.lstrip('#').strip()
             if not clean_line:
                 continue
-            quality, url, anchor = self._parse_room_line(clean_line)
+            quality, url, anchor, ip = parse_room_line(
+                clean_line,
+                default_quality=default_quality,
+                quality_choices=QUALITY_CHOICES,
+            )
             if not url:
                 continue
+            platform = detect_platform(url)
+            effective_ip = resolve_effective_ip(ip, anchor, fallback="") if (ip or anchor) else ""
             rooms.append({
                 "line": idx,
                 "quality": quality,
                 "url": url,
                 "anchor": anchor,
-                "platform": detect_platform(url),
+                "ip": ip,
+                "effective_ip": effective_ip,
+                "platform": platform,
+                "platform_folder": normalize_platform_folder(platform),
                 "commented": commented,
                 "raw": raw_line.rstrip("\r\n"),
             })
@@ -211,6 +229,7 @@ class DashboardState:
     def add_room(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         url = normalize_url(payload.get("url") or "")
         anchor = (payload.get("anchor") or "").strip().replace("\r", "").replace("\n", "")
+        ip = validate_ip_name(payload.get("ip"))
         quality = (payload.get("quality") or "").strip() or self.default_quality_getter() or "原画"
 
         if not url:
@@ -222,7 +241,7 @@ class DashboardState:
 
         quality = quality if quality in QUALITY_CHOICES else "原画"
         anchor = anchor or "未命名主播"
-        line = f"{quality},{url},主播: {anchor}\n"
+        line = format_room_line(quality, url, anchor, ip)
 
         with self.url_file_lock:
             lines = self._read_lines_locked()
@@ -240,6 +259,8 @@ class DashboardState:
             "quality": quality,
             "url": url,
             "anchor": anchor,
+            "ip": ip,
+            "effective_ip": resolve_effective_ip(ip, anchor),
         }
 
     def delete_room(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -336,6 +357,8 @@ class DashboardState:
         url = normalize_url(payload.get("url") or "")
         new_anchor = (payload.get("anchor") or "").strip().replace("\r", "").replace("\n", "")
         new_quality = (payload.get("quality") or "").strip()
+        has_ip_field = "ip" in payload
+        validated_ip = validate_ip_name(payload.get("ip")) if has_ip_field else ""
 
         if not url:
             raise ValueError("直播间地址不能为空")
@@ -349,15 +372,23 @@ class DashboardState:
 
             final_anchor = new_anchor or target_room.get("anchor", "未命名主播")
             final_quality = new_quality if new_quality in QUALITY_CHOICES else target_room.get("quality", "原画")
+            final_ip = validated_ip if has_ip_field else str(target_room.get("ip") or "")
 
             line_index = target_room["line"] - 1
-            prefix = '#' if target_room["commented"] else ''
-            lines[line_index] = f"{prefix}{final_quality},{url},主播: {final_anchor}\n"
+            lines[line_index] = format_room_line(
+                final_quality,
+                url,
+                final_anchor,
+                final_ip,
+                commented=bool(target_room["commented"]),
+            )
             atomic_write_lines(self.url_config_path, lines, self.encoding)
 
         return {
             "url": url,
             "anchor": final_anchor,
+            "ip": final_ip,
+            "effective_ip": resolve_effective_ip(final_ip, final_anchor),
             "quality": final_quality,
             "updated": True,
         }
@@ -366,6 +397,7 @@ class DashboardState:
         """批量导入多行直播间链接，单次持锁原子写盘并去重。"""
         raw_text = payload.get("text")
         raw_items = payload.get("items")
+        default_ip = validate_ip_name(payload.get("ip"))
         default_quality = (payload.get("quality") or "").strip() or self.default_quality_getter() or "原画"
         if default_quality not in QUALITY_CHOICES:
             default_quality = "原画"
@@ -380,27 +412,38 @@ class DashboardState:
                 elif isinstance(item, dict):
                     u = (item.get("url") or "").strip()
                     a = (item.get("anchor") or "").strip()
+                    item_ip = validate_ip_name(item.get("ip"))
                     q = (item.get("quality") or default_quality).strip()
                     if u:
-                        candidate_lines.append(f"{q},{u},主播: {a}" if a else f"{q},{u}")
+                        ip_part = f",IP: {item_ip}" if item_ip else ""
+                        candidate_lines.append(f"{q},{u},主播: {a}{ip_part}" if a else f"{q},{u}{ip_part}")
         else:
             raise ValueError("请提供多行直播间链接文本")
 
-        parsed_entries: List[Tuple[str, str, str]] = []
+        parsed_entries: List[Tuple[str, str, str, str]] = []
         errors: List[Dict[str, str]] = []
         for idx, raw_line in enumerate(candidate_lines, start=1):
             stripped = raw_line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
-            quality, url, anchor = self._parse_room_line(stripped)
+            quality, url, anchor, line_ip = parse_room_line(
+                stripped,
+                default_quality=default_quality,
+                quality_choices=QUALITY_CHOICES,
+            )
             if not any(q in stripped for q in QUALITY_CHOICES):
                 quality = default_quality
             parsed = urlparse(url)
             if parsed.scheme not in ("http", "https") or not parsed.netloc or "." not in parsed.netloc:
                 errors.append({"line": str(idx), "input": stripped[:120], "error": "直播间地址格式无效"})
                 continue
+            try:
+                final_ip = validate_ip_name(line_ip) if line_ip else default_ip
+            except ValueError as exc:
+                errors.append({"line": str(idx), "input": stripped[:120], "error": str(exc)})
+                continue
             clean_anchor = (anchor or "未命名主播").replace("\r", "").replace("\n", "").strip() or "未命名主播"
-            parsed_entries.append((quality, url, clean_anchor))
+            parsed_entries.append((quality, url, clean_anchor, final_ip))
 
         if not parsed_entries and not errors:
             raise ValueError("未检测到可导入的直播间地址")
@@ -412,13 +455,19 @@ class DashboardState:
             existing = {room["url"] for room in self._parse_rooms_from_lines(lines)}
             if lines and not lines[-1].endswith("\n"):
                 lines[-1] = lines[-1] + "\n"
-            for quality, url, anchor in parsed_entries:
+            for quality, url, anchor, ip in parsed_entries:
                 if url in existing:
                     skipped.append(url)
                     continue
                 existing.add(url)
-                lines.append(f"{quality},{url},主播: {anchor}\n")
-                added.append({"quality": quality, "url": url, "anchor": anchor})
+                lines.append(format_room_line(quality, url, anchor, ip))
+                added.append({
+                    "quality": quality,
+                    "url": url,
+                    "anchor": anchor,
+                    "ip": ip,
+                    "effective_ip": resolve_effective_ip(ip, anchor),
+                })
             if added:
                 atomic_write_lines(self.url_config_path, lines, self.encoding)
 
@@ -619,7 +668,7 @@ class DashboardState:
         recent_7d_count = 0
         recent_7d_bytes = 0
         by_platform: Dict[str, Dict[str, Any]] = {}
-        by_anchor: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        by_anchor: Dict[str, Dict[str, Any]] = {}
 
         for rec in recordings:
             size = int(rec.get("size") or 0)
@@ -641,13 +690,16 @@ class DashboardState:
                 pass
 
             plat = str(rec.get("platform") or "未知")
-            anchor = str(rec.get("anchor") or "未知")
+            anchor = str(rec.get("ip") or rec.get("anchor") or "未知")
             p_item = by_platform.setdefault(plat, {"platform": plat, "count": 0, "size": 0})
             p_item["count"] += 1
             p_item["size"] += size
 
-            a_key = (plat, anchor)
-            a_item = by_anchor.setdefault(a_key, {"platform": plat, "anchor": anchor, "count": 0, "size": 0})
+            a_item = by_anchor.setdefault(
+                anchor,
+                {"anchor": anchor, "ip": anchor, "platforms": set(), "count": 0, "size": 0},
+            )
+            a_item["platforms"].add(plat)
             a_item["count"] += 1
             a_item["size"] += size
 
@@ -669,8 +721,10 @@ class DashboardState:
             ],
             "top_anchors": [
                 {
-                    "platform": a["platform"],
+                    "platform": "/".join(sorted(a["platforms"])),
+                    "platforms": sorted(a["platforms"]),
                     "anchor": a["anchor"],
+                    "ip": a["ip"],
                     "count": a["count"],
                     "size_gb": round(a["size"] / gb, 2),
                 }
@@ -815,13 +869,11 @@ class DashboardState:
                             file_size = stat.st_size
                             modified_time = datetime.datetime.fromtimestamp(stat.st_mtime)
 
-                            # 提取主播名和平台
-                            path_parts = rel_path.split(os.sep)
-                            if self.nas_archive is not None and len(path_parts) >= 4:
-                                platform, anchor = path_parts[-4], path_parts[-3]
-                            else:
-                                platform = path_parts[0] if len(path_parts) > 0 else "未知"
-                                anchor = path_parts[1] if len(path_parts) > 1 else "未知"
+                            # 提取 IP/主播名和平台（同时兼容 <IP>/<平台>/ 与旧版 <平台>/<主播>/）
+                            platform, anchor = parse_recording_path(
+                                rel_path,
+                                has_nas_archive=self.nas_archive is not None,
+                            )
 
                             probe_meta = self.media_probe.get_or_schedule(
                                 Path(filepath), stat.st_mtime_ns, file_size
@@ -835,6 +887,7 @@ class DashboardState:
                                 "extension": extension,
                                 "platform": platform,
                                 "anchor": anchor,
+                                "ip": anchor,
                                 "probed": bool(probe_meta and probe_meta.get("probed")),
                             }
                             if probe_meta:
@@ -861,48 +914,11 @@ class DashboardState:
 
     def _parse_room_line(self, line: str) -> Tuple[str, str, str]:
         default_quality = self.default_quality_getter() or "原画"
-        anchor = ""
-
-        if '主播:' in line:
-            parts = line.split('主播:', maxsplit=1)
-            line = parts[0].strip().rstrip(',')
-            anchor = parts[1].strip()
-        elif '主播：' in line:
-            parts = line.split('主播：', maxsplit=1)
-            line = parts[0].strip().rstrip(',')
-            anchor = parts[1].strip()
-
-        if re.search('[,，]', line):
-            split_line = re.split('[,，]', line, maxsplit=2)
-        else:
-            split_line = [line, '']
-
-        if len(split_line) == 1:
-            url = split_line[0].strip()
-            quality = default_quality
-        elif len(split_line) == 2:
-            first, second = split_line
-            if self._contains_url(first.strip()):
-                url = first.strip()
-                quality = default_quality
-                anchor = anchor or second.strip()
-            else:
-                quality = first.strip() or default_quality
-                url = second.strip()
-        else:
-            quality = split_line[0].strip() or default_quality
-            url = split_line[1].strip()
-            anchor = anchor or split_line[2].strip()
-
-        if "://" not in url:
-            url = f"https://{url}"
-
-        if quality not in QUALITY_CHOICES:
-            quality = default_quality
-
-        anchor = anchor.strip()
-        if anchor.startswith("主播"):
-            anchor = anchor.split(":", maxsplit=1)[-1].split("：", maxsplit=1)[-1].strip()
+        quality, url, anchor, _ip = parse_room_line(
+            line,
+            default_quality=default_quality,
+            quality_choices=QUALITY_CHOICES,
+        )
         return quality, url, anchor
 
     @staticmethod

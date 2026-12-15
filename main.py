@@ -40,6 +40,12 @@ from src.nas_recording import finalize_native_recording
 from src.proxy import ProxyDetector
 from src.retention import execute_retention_cleanup, read_retention_policy
 from src.shutdown import ShutdownCoordinator, stop_process_gracefully
+from src.storage_layout import (
+    LAYOUT_IP_FIRST,
+    build_recording_dir,
+    normalize_folder_layout,
+    parse_room_line,
+)
 from src.webdav_client import WebDavUploader
 from src.utils import logger
 from src import utils
@@ -71,6 +77,18 @@ recording = set()
 recording_lock = threading.Lock()
 recording_sessions_lock = threading.Lock()
 recording_sessions: dict[str, dict[str, Any]] = {}
+room_metadata_lock = threading.Lock()
+room_metadata_by_url: dict[str, dict[str, str]] = {}
+folder_layout = LAYOUT_IP_FIRST
+
+
+def get_room_metadata(url: str) -> dict[str, str] | None:
+    norm = normalize_url(url)
+    if not norm:
+        return None
+    with room_metadata_lock:
+        meta = room_metadata_by_url.get(norm)
+        return dict(meta) if meta is not None else None
 dashboard_server: DashboardServer | None = None
 dashboard_auth: DashboardAuth | None = None
 nas_archive = None
@@ -752,6 +770,7 @@ def direct_download_stream(source_url: str, save_path: str, record_name: str, li
 def finish_nas_recording(output: str, session: dict[str, Any], *, convert: bool = False) -> None:
     finalize_native_recording(
         nas_archive, output, session['nas_platform'], session['anchor_name'],
+        ip=session.get('ip_name'),
         to_mp4=convert and converts_to_mp4, to_h264=converts_to_h264,
         delete_original=delete_origin_file, logger=logger,
     )
@@ -951,7 +970,19 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
     global error_count
 
     while True:
-        record_quality_zh, record_url, anchor_name = url_data
+        if len(url_data) >= 4:
+            record_quality_zh, record_url, initial_anchor, initial_ip = url_data[:4]
+        else:
+            record_quality_zh, record_url, initial_anchor = url_data[:3]
+            initial_ip = ''
+        latest_meta = get_room_metadata(record_url)
+        if latest_meta is not None:
+            record_quality_zh = latest_meta.get('quality') or record_quality_zh
+            anchor_name = latest_meta.get('anchor', initial_anchor)
+            ip_name = latest_meta.get('ip', initial_ip)
+        else:
+            anchor_name = initial_anchor
+            ip_name = initial_ip
         if (
             lifecycle.should_stop_url(record_url)
             or record_url in url_comments
@@ -977,6 +1008,13 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
             # print(f'\r代理地址:{proxy_address}')
             # print(f'\r全局代理:{global_proxy}')
             while True:
+                latest_meta = get_room_metadata(record_url)
+                if latest_meta is not None:
+                    record_quality_zh = latest_meta.get('quality') or record_quality_zh
+                    record_quality = get_quality_code(record_quality_zh)
+                    if latest_meta.get('anchor'):
+                        anchor_name = latest_meta['anchor']
+                    ip_name = latest_meta.get('ip', '')
                 slot_token = None
                 proxy_address = None
                 record_proxy = None
@@ -1561,7 +1599,8 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                             clear_record_info(record_name, record_url)
                             return
 
-                        if not url_data[-1] and run_once is False:
+                        has_configured_anchor = bool(initial_anchor or (latest_meta and latest_meta.get('anchor')))
+                        if not has_configured_anchor and run_once is False:
                             if new_record_url:
                                 need_update_line_list.append(
                                     f'{record_url}|{new_record_url},主播: {anchor_name.strip()}')
@@ -1623,6 +1662,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                             real_url = select_source_url(record_url, port_info)
                             full_path = f'{default_path}/{platform}'
+                            ip_folder_name = anchor_name
                             if real_url:
                                 now = datetime.datetime.today().strftime("%Y-%m-%d_%H-%M-%S")
                                 live_title = port_info.get('title')
@@ -1632,24 +1672,30 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                     title_in_name = live_title + '_' if filename_by_title else ''
 
                                 try:
-                                    if len(video_save_path) > 0:
-                                        if not video_save_path.endswith(('/', '\\')):
-                                            full_path = f'{video_save_path}/{platform}'
-                                        else:
-                                            full_path = f'{video_save_path}{platform}'
-
-                                    full_path = full_path.replace("\\", '/')
-                                    if folder_by_author:
-                                        full_path = f'{full_path}/{anchor_name}'
-                                    if folder_by_time:
-                                        full_path = f'{full_path}/{now[:10]}'
-                                    if folder_by_title and port_info.get('title'):
-                                        if folder_by_time:
-                                            full_path = f'{full_path}/{live_title}_{anchor_name}'
-                                        else:
-                                            full_path = f'{full_path}/{now[:10]}_{live_title}'
+                                    live_meta = get_room_metadata(record_url)
+                                    active_ip_raw = (
+                                        live_meta.get('ip', ip_name) if live_meta is not None else ip_name
+                                    )
+                                    ip_folder_name = clean_name(active_ip_raw) if active_ip_raw else anchor_name
+                                    base_save_dir = video_save_path if len(video_save_path) > 0 else default_path
+                                    full_path = build_recording_dir(
+                                        base_save_dir,
+                                        platform,
+                                        anchor_name,
+                                        ip_name=ip_folder_name,
+                                        layout=folder_layout,
+                                        folder_by_author=folder_by_author,
+                                        folder_by_time=folder_by_time,
+                                        folder_by_title=bool(folder_by_title and port_info.get('title')),
+                                        date_str=now[:10],
+                                        live_title=live_title or '',
+                                    )
                                     if nas_archive:
-                                        nas_platform = {'抖音直播': 'douyin', '快手直播': 'kuaishou'}.get(platform, platform)
+                                        nas_platform = {
+                                            '抖音直播': 'douyin',
+                                            '快手直播': 'kuaishou',
+                                            '小红书直播': 'xiaohongshu',
+                                        }.get(platform, platform)
                                         full_path = str(nas_archive.work_dir / 'native' / uuid.uuid4().hex)
                                     if not os.path.exists(full_path):
                                         os.makedirs(full_path)
@@ -1716,6 +1762,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                 session_details = {
                                     "record_url": record_url,
                                     "anchor_name": anchor_name,
+                                    "ip_name": ip_folder_name,
                                     "platform": platform,
                                     "quality": record_quality_zh,
                                     "title": live_title or ""
@@ -2362,6 +2409,7 @@ if nas_config_path:
             targets=settings.get('targets'),
             output_folder=settings['output_folder'],
             upload_enabled=not external_sync,
+            layout=settings.get('layout', 'platform_first'),
         )
         if settings.get('wechat_url'):
             from src.wechat_recorder import WechatRecorder
@@ -2424,6 +2472,9 @@ while True:
     video_save_path = read_config_value(config, '录制设置', '直播保存路径(不填则默认)', "")
     record_storage_root = video_save_path if video_save_path.strip() else default_path
     record_root_dir = os.path.abspath(record_storage_root)
+    folder_layout = normalize_folder_layout(
+        read_config_value(config, '录制设置', '保存目录结构(ip优先/平台优先)', "ip优先")
+    )
     folder_by_author = options.get(read_config_value(config, '录制设置', '保存文件夹是否以作者区分', "是"), False)
     folder_by_time = options.get(read_config_value(config, '录制设置', '保存文件夹是否以时间区分', "否"), False)
     folder_by_title = options.get(read_config_value(config, '录制设置', '保存文件夹是否以标题区分', "否"), False)
@@ -2729,33 +2780,19 @@ while True:
                 if is_comment_line:
                     line = line.lstrip('#')
 
-                if re.search('[,，]', line):
-                    split_line = re.split('[,，]', line)
-                else:
-                    split_line = [line, '']
-
-                if len(split_line) == 1:
-                    url = split_line[0]
-                    quality, name = [video_record_quality, '']
-                elif len(split_line) == 2:
-                    if contains_url(split_line[0]):
-                        quality = video_record_quality
-                        url, name = split_line
-                    else:
-                        quality, url = split_line
-                        name = ''
-                else:
-                    quality, url, name = split_line
-
-                if quality not in ("原画", "蓝光", "超清", "高清", "标清", "流畅"):
-                    quality = '原画'
+                quality, url, name, ip_name = parse_room_line(line, default_quality=video_record_quality)
+                if not url or '://' not in url or len(url.split('/')) < 3:
+                    if not origin_line.startswith('#'):
+                        color_obj.print_colored(f"\r{origin_line.strip()} 本行包含未知链接.此条跳过", color_obj.YELLOW)
+                        update_file(url_config_file, old_str=origin_line, new_str=origin_line, start_str='#')
+                    continue
 
                 if url not in url_line_list:
                     url_line_list.append(url)
                 else:
                     delete_line(url_config_file, origin_line)
+                    continue
 
-                url = 'https://' + url if '://' not in url else url
                 url_host = url.split('/')[2]
 
                 platform_host = [
@@ -2868,7 +2905,7 @@ while True:
                     if is_comment_line:
                         url_comments.append(url)
                     else:
-                        new_line = (quality, url, name)
+                        new_line = (quality, url, name, ip_name)
                         url_tuples_list.append(new_line)
                 else:
                     if not origin_line.startswith('#'):
@@ -2888,6 +2925,18 @@ while True:
                 update_file(url_config_file, old_str=replace_words[0], new_str=new_word, start_str=start_with)
 
         text_no_repeat_url = list(set(url_tuples_list))
+        with room_metadata_lock:
+            fresh_meta: dict[str, dict[str, str]] = {}
+            for item_q, item_u, item_a, item_ip in text_no_repeat_url:
+                norm_u = normalize_url(item_u)
+                if norm_u:
+                    fresh_meta[norm_u] = {
+                        "quality": item_q,
+                        "anchor": item_a,
+                        "ip": item_ip,
+                    }
+            room_metadata_by_url.clear()
+            room_metadata_by_url.update(fresh_meta)
         lifecycle.sync_config_urls(
             active_urls=[item[1] for item in text_no_repeat_url],
             commented_urls=url_comments,

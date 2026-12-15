@@ -277,6 +277,8 @@ let cachedLiveByUrl = new Map();
 let cachedCookiePlatforms = [];
 let cachedRecordings = [];
 let cachedArchiveStatus = null;
+let currentFolderLayout = 'ip_first';
+let currentFolderByTime = false;
 let recordingsPage = 1;
 let logsRequestId = 0;
 let basicSettingsDirty = false;
@@ -301,10 +303,17 @@ function formatRelativeTime(isoStr) {
 }
 
 function renderBasicSettings(settings) {
-    if (!settings || basicSettingsDirty) return;
+    if (!settings) return;
+    currentFolderLayout = settings.folder_layout || 'ip_first';
+    currentFolderByTime = Boolean(settings.folder_by_time);
+    if (basicSettingsDirty) return;
     document.getElementById('bs-delay').value = settings.delay_seconds ?? 600;
     document.getElementById('bs-quality').value = settings.default_quality || '原画';
     document.getElementById('bs-format').value = settings.video_format || 'ts';
+    const layoutEl = document.getElementById('bs-folder-layout');
+    if (layoutEl) layoutEl.value = currentFolderLayout;
+    const byTimeEl = document.getElementById('bs-folder-by-time');
+    if (byTimeEl) byTimeEl.checked = currentFolderByTime;
     document.getElementById('bs-split-seconds').value = settings.split_seconds ?? 1800;
     document.getElementById('bs-disk-limit').value = settings.disk_limit_gb ?? 1.0;
     document.getElementById('bs-max-threads').value = settings.max_threads ?? 3;
@@ -607,14 +616,29 @@ function renderCookieHealth(cookiesMap, platformsList, qrPlatformsList) {
 
 const PLATFORM_BADGE_MAP = {
     '抖音直播': { label: '抖音', cls: 'platform-douyin' },
+    '抖音': { label: '抖音', cls: 'platform-douyin' },
+    'douyin': { label: '抖音', cls: 'platform-douyin' },
     '快手直播': { label: '快手', cls: 'platform-kuaishou' },
-    'B站直播': { label: 'B站', cls: 'platform-bilibili' },
+    '快手': { label: '快手', cls: 'platform-kuaishou' },
+    'kuaishou': { label: '快手', cls: 'platform-kuaishou' },
     '小红书直播': { label: '小红书', cls: 'platform-xhs' },
+    '小红书': { label: '小红书', cls: 'platform-xhs' },
+    'xiaohongshu': { label: '小红书', cls: 'platform-xhs' },
+    '视频号': { label: '视频号', cls: 'platform-wechat' },
+    '微信视频号': { label: '视频号', cls: 'platform-wechat' },
+    'wxchannels': { label: '视频号', cls: 'platform-wechat' },
+    'B站直播': { label: 'B站', cls: 'platform-bilibili' },
+    'B站': { label: 'B站', cls: 'platform-bilibili' },
     '虎牙直播': { label: '虎牙', cls: 'platform-huya' },
+    '虎牙': { label: '虎牙', cls: 'platform-huya' },
     '斗鱼直播': { label: '斗鱼', cls: 'platform-douyu' },
+    '斗鱼': { label: '斗鱼', cls: 'platform-douyu' },
     'TikTok直播': { label: 'TikTok', cls: 'platform-tiktok' },
+    'TikTok': { label: 'TikTok', cls: 'platform-tiktok' },
     'YouTube直播': { label: 'YouTube', cls: 'platform-youtube' },
+    'YouTube': { label: 'YouTube', cls: 'platform-youtube' },
     'Twitch直播': { label: 'Twitch', cls: 'platform-twitch' },
+    'Twitch': { label: 'Twitch', cls: 'platform-twitch' },
 };
 
 function getRoomPlatform(room) {
@@ -633,9 +657,64 @@ function getRoomPlatform(room) {
     return '其他平台';
 }
 
+function getRoomPlatformFolder(room) {
+    if (room && room.platform_folder) return room.platform_folder;
+    const plat = getRoomPlatform(room);
+    return (PLATFORM_BADGE_MAP[plat] && PLATFORM_BADGE_MAP[plat].label) || plat || '其他平台';
+}
+
+function getRoomEffectiveIp(room) {
+    return (room && (room.effective_ip || room.ip || room.anchor)) || '未命名';
+}
+
 function renderPlatformBadge(platform) {
     const info = PLATFORM_BADGE_MAP[platform] || { label: platform || '其他', cls: '' };
     return `<span class="platform-badge ${info.cls}">${escapeHTML(info.label)}</span>`;
+}
+
+function syncIpSuggestions(rooms) {
+    const datalist = document.getElementById('ip-suggestions');
+    if (!datalist) return;
+    const ips = new Set();
+    for (const room of rooms || []) {
+        const ip = getRoomEffectiveIp(room);
+        if (ip && ip !== '未命名' && ip !== '未命名主播') {
+            ips.add(ip);
+        }
+    }
+    const sorted = Array.from(ips).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+    datalist.innerHTML = sorted.map(ip => `<option value="${escapeHTML(ip)}"></option>`).join('');
+}
+
+function formatTargetPathPreview(ipValue, anchorValue, urlValue) {
+    const ip = (ipValue || '').trim() || (anchorValue || '').trim() || '<主播名>';
+    const plat = getRoomPlatform({ url: urlValue || '' });
+    const platFolder = (PLATFORM_BADGE_MAP[plat] && PLATFORM_BADGE_MAP[plat].label) || plat;
+    const dateSuffix = currentFolderByTime ? 'YYYY-MM-DD/' : '';
+    if (currentFolderLayout === 'platform_first') {
+        return `保存目录预览：${plat}/${ip}/${dateSuffix}`;
+    }
+    return `保存目录预览：${ip}/${platFolder}/${dateSuffix}`;
+}
+
+function updateAddRoomPathPreview() {
+    const el = document.getElementById('room-path-preview');
+    if (!el) return;
+    el.textContent = formatTargetPathPreview(
+        document.getElementById('room-ip')?.value,
+        document.getElementById('room-anchor')?.value,
+        document.getElementById('room-url')?.value
+    );
+}
+
+function updateEditRoomPathPreview() {
+    const el = document.getElementById('edit-path-preview');
+    if (!el) return;
+    el.textContent = formatTargetPathPreview(
+        document.getElementById('edit-ip')?.value,
+        document.getElementById('edit-anchor')?.value,
+        document.getElementById('edit-url')?.value
+    );
 }
 
 function syncRoomPlatformFilterOptions(rooms) {
@@ -660,8 +739,10 @@ function syncRoomPlatformFilterOptions(rooms) {
     }
 }
 
-function buildRoomRowHtml(room, showPlatformCol) {
+function buildRoomRowHtml(room, showPlatformCol, showIpTag = false) {
     const plat = getRoomPlatform(room);
+    const platFolder = getRoomPlatformFolder(room);
+    const effectiveIp = getRoomEffectiveIp(room);
     const liveInfo = cachedLiveByUrl.get(room.url);
     const health = room.health || null;
     const errCount = (!room.commented && health) ? Number(health.consecutive_errors || 0) : 0;
@@ -687,11 +768,20 @@ function buildRoomRowHtml(room, showPlatformCol) {
     const checkBtnHtml = !room.commented
         ? `<button class="btn-check" data-url="${escapeHTML(room.url)}" data-anchor="${escapeHTML(room.anchor || '未命名')}">检测</button>`
         : '';
+    const targetDir = currentFolderLayout === 'platform_first'
+        ? `${plat}/${effectiveIp}/`
+        : `${effectiveIp}/${platFolder}/`;
+    const ipSubHtml = showIpTag && room.ip
+        ? `<span class="ip-badge" style="margin-left:6px;">IP: ${escapeHTML(room.ip)}</span>`
+        : '';
     return `
         <tr>
             ${batchMode ? `<td><input type="checkbox" class="checkbox room-checkbox" data-url="${escapeHTML(room.url)}" ${checkedAttr}></td>` : ''}
             ${showPlatformCol ? `<td>${renderPlatformBadge(plat)}</td>` : ''}
-            <td>${escapeHTML(room.anchor || '未命名')}</td>
+            <td>
+                <div>${escapeHTML(room.anchor || '未命名')}${ipSubHtml}</div>
+                <div class="path-chip" title="录播归档目录">${escapeHTML(targetDir)}</div>
+            </td>
             <td>${escapeHTML(room.quality)}</td>
             <td><div>${statusHtml}</div>${healthSub}</td>
             <td>${externalLink(room.url, '打开')}</td>
@@ -701,7 +791,7 @@ function buildRoomRowHtml(room, showPlatformCol) {
                     <button class="btn-toggle" data-url="${escapeHTML(room.url)}" data-anchor="${escapeHTML(room.anchor || '未命名')}" data-commented="${room.commented}">
                         ${room.commented ? '恢复' : '暂停'}
                     </button>
-                    <button class="btn-edit" data-url="${escapeHTML(room.url)}" data-anchor="${escapeHTML(room.anchor || '未命名')}" data-quality="${escapeHTML(room.quality)}">编辑</button>
+                    <button class="btn-edit" data-url="${escapeHTML(room.url)}" data-anchor="${escapeHTML(room.anchor || '未命名')}" data-ip="${escapeHTML(room.ip || '')}" data-quality="${escapeHTML(room.quality)}">编辑</button>
                     <button class="btn-delete" data-url="${escapeHTML(room.url)}" data-anchor="${escapeHTML(room.anchor || '未命名')}">删除</button>
                 </div>
             </td>
@@ -712,6 +802,7 @@ function buildRoomRowHtml(room, showPlatformCol) {
 function renderRooms(rooms) {
     cachedRooms = Array.isArray(rooms) ? rooms : [];
     syncRoomPlatformFilterOptions(cachedRooms);
+    syncIpSuggestions(cachedRooms);
     if (!cachedRooms.length) {
         selectedRooms.clear();
         roomsContainer.innerHTML = '<p>尚未配置直播间。</p>';
@@ -728,10 +819,12 @@ function renderRooms(rooms) {
     const keyword = (document.getElementById('room-search')?.value || '').trim().toLowerCase();
     const platformFilter = document.getElementById('room-platform-filter')?.value || 'all';
     const statusFilter = document.getElementById('room-status-filter')?.value || 'all';
-    const groupByPlatform = Boolean(document.getElementById('room-group-by-platform')?.checked);
+    const groupMode = document.getElementById('room-group-mode')?.value || 'ip';
 
     const filtered = cachedRooms.filter(room => {
         const plat = getRoomPlatform(room);
+        const platFolder = getRoomPlatformFolder(room);
+        const effectiveIp = getRoomEffectiveIp(room);
         const isRecording = cachedLiveByUrl.has(room.url);
         const hasError = !room.commented && room.health && Number(room.health.consecutive_errors || 0) > 0;
         if (platformFilter !== 'all' && plat !== platformFilter) return false;
@@ -740,7 +833,7 @@ function renderRooms(rooms) {
         if (statusFilter === 'paused' && !room.commented) return false;
         if (statusFilter === 'error' && !hasError) return false;
         if (keyword) {
-            const hay = `${room.anchor || ''} ${plat} ${room.url || ''} ${room.quality || ''}`.toLowerCase();
+            const hay = `${room.anchor || ''} ${room.ip || ''} ${effectiveIp} ${plat} ${platFolder} ${room.url || ''} ${room.quality || ''}`.toLowerCase();
             if (!hay.includes(keyword)) return false;
         }
         return true;
@@ -752,7 +845,57 @@ function renderRooms(rooms) {
         return;
     }
 
-    if (groupByPlatform) {
+    if (groupMode === 'ip') {
+        const groups = new Map();
+        for (const room of filtered) {
+            const ipKey = getRoomEffectiveIp(room);
+            if (!groups.has(ipKey)) groups.set(ipKey, []);
+            groups.get(ipKey).push(room);
+        }
+        const sortedGroups = Array.from(groups.entries()).sort(
+            (a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], 'zh-CN')
+        );
+        roomsContainer.innerHTML = sortedGroups.map(([ipName, items]) => {
+            const activeCnt = items.filter(r => !r.commented).length;
+            const liveCnt = items.filter(r => cachedLiveByUrl.has(r.url)).length;
+            const pausedCnt = items.length - activeCnt;
+            const platBadges = Array.from(new Set(items.map(r => getRoomPlatform(r))))
+                .map(p => renderPlatformBadge(p))
+                .join('');
+            const metaParts = [`共 ${items.length} 个账号`];
+            if (liveCnt > 0) metaParts.push(`录制中 ${liveCnt}`);
+            if (activeCnt > 0) metaParts.push(`监控中 ${activeCnt}`);
+            if (pausedCnt > 0) metaParts.push(`已暂停 ${pausedCnt}`);
+            const rows = items.map(room => buildRoomRowHtml(room, true, false)).join('');
+            return `
+                <div class="platform-group">
+                    <div class="platform-group-header">
+                        <div class="platform-group-title">
+                            <span class="ip-badge">📁 ${escapeHTML(ipName)}/</span>
+                            ${platBadges}
+                        </div>
+                        <div class="platform-group-meta">${escapeHTML(metaParts.join(' · '))}</div>
+                    </div>
+                    <div class="table-scroll">
+                        <table>
+                            <thead>
+                                <tr>
+                                    ${batchMode ? '<th style="width:40px;"></th>' : ''}
+                                    <th>平台</th>
+                                    <th>主播 / 归档目录</th>
+                                    <th>画质</th>
+                                    <th>状态</th>
+                                    <th>链接</th>
+                                    <th>操作</th>
+                                </tr>
+                            </thead>
+                            <tbody>${rows}</tbody>
+                        </table>
+                    </div>
+                </div>
+            `;
+        }).join('');
+    } else if (groupMode === 'platform') {
         const groups = new Map();
         for (const room of filtered) {
             const plat = getRoomPlatform(room);
@@ -770,7 +913,7 @@ function renderRooms(rooms) {
             if (liveCnt > 0) metaParts.push(`录制中 ${liveCnt}`);
             if (activeCnt > 0) metaParts.push(`监控中 ${activeCnt}`);
             if (pausedCnt > 0) metaParts.push(`已暂停 ${pausedCnt}`);
-            const rows = items.map(room => buildRoomRowHtml(room, false)).join('');
+            const rows = items.map(room => buildRoomRowHtml(room, false, true)).join('');
             return `
                 <div class="platform-group">
                     <div class="platform-group-header">
@@ -785,7 +928,7 @@ function renderRooms(rooms) {
                             <thead>
                                 <tr>
                                     ${batchMode ? '<th style="width:40px;"></th>' : ''}
-                                    <th>主播</th>
+                                    <th>主播 / 归档目录</th>
                                     <th>画质</th>
                                     <th>状态</th>
                                     <th>链接</th>
@@ -799,7 +942,7 @@ function renderRooms(rooms) {
             `;
         }).join('');
     } else {
-        const rows = filtered.map(room => buildRoomRowHtml(room, true)).join('');
+        const rows = filtered.map(room => buildRoomRowHtml(room, true, true)).join('');
         roomsContainer.innerHTML = `
             <div class="table-scroll">
                 <table>
@@ -807,7 +950,7 @@ function renderRooms(rooms) {
                         <tr>
                             ${batchMode ? '<th style="width:40px;"></th>' : ''}
                             <th>平台</th>
-                            <th>主播</th>
+                            <th>主播 / 归档目录</th>
                             <th>画质</th>
                             <th>状态</th>
                             <th>链接</th>
@@ -909,7 +1052,7 @@ function renderRecordings(recordings, archive) {
         if (extFilter === 'audio' && !['m4a', 'mp3'].includes(ext)) return false;
         if (extFilter !== 'all' && extFilter !== 'audio' && ext !== extFilter) return false;
         if (keyword) {
-            const hay = `${rec.anchor || ''} ${rec.platform || ''} ${rec.filename || ''}`.toLowerCase();
+            const hay = `${rec.ip || ''} ${rec.anchor || ''} ${rec.platform || ''} ${rec.filename || ''} ${rec.path || ''}`.toLowerCase();
             if (!hay.includes(keyword)) return false;
         }
         return true;
@@ -964,15 +1107,17 @@ function renderRecordings(recordings, archive) {
                 }
             }
         }
+        const dirPath = rec.path && rec.path.includes('/') ? rec.path.slice(0, rec.path.lastIndexOf('/') + 1) : '';
         return `
         <tr>
             <td class="thumb-cell">${thumbHtml}</td>
             <td>
-                <div>${escapeHTML(rec.anchor)}</div>
-                <div class="muted">${escapeHTML(rec.platform)}</div>
+                <div>${escapeHTML(rec.ip || rec.anchor)}</div>
+                <div style="margin-top:3px;">${renderPlatformBadge(rec.platform)}</div>
             </td>
             <td>
                 <div>${extBadge}${escapeHTML(rec.filename)}</div>
+                ${dirPath ? `<div class="path-chip">${escapeHTML(dirPath)}</div>` : ''}
                 ${metaChips.length ? `<div class="meta-badges">${metaChips.join('')}</div>` : ''}
             </td>
             <td>${rec.modified ? new Date(rec.modified.replace(' ', 'T')).toLocaleString('zh-CN') : '—'}</td>
@@ -986,7 +1131,7 @@ function renderRecordings(recordings, archive) {
             <thead>
                 <tr>
                     <th class="thumb-cell">封面</th>
-                    <th>主播</th>
+                    <th>IP / 主播</th>
                     <th>文件名</th>
                     <th>录制时间</th>
                     ${nasEnabled ? `<th>${externalSync ? '归档状态' : '归档与上传'}</th>` : ''}
@@ -1566,12 +1711,16 @@ function handleEdit(event) {
     const btn = event.target;
     const url = btn.dataset.url;
     const anchor = btn.dataset.anchor;
+    const ip = btn.dataset.ip || '';
     const quality = btn.dataset.quality;
 
     document.getElementById('edit-url').value = url;
     document.getElementById('edit-anchor').value = anchor;
+    const editIpEl = document.getElementById('edit-ip');
+    if (editIpEl) editIpEl.value = ip;
     document.getElementById('edit-quality').value = quality;
     editAlert.innerHTML = '';
+    updateEditRoomPathPreview();
     editModal.classList.add('show');
 }
 
@@ -1723,11 +1872,20 @@ const topbarAddRoomBtn = document.getElementById('topbar-add-room-btn');
 const cancelAddRoomBtn = document.getElementById('cancel-add-room-btn');
 if (topbarAddRoomBtn && addRoomModal) {
     topbarAddRoomBtn.addEventListener('click', () => {
+        updateAddRoomPathPreview();
         addRoomModal.classList.add('show');
         const urlInput = document.getElementById('room-url');
         if (urlInput) setTimeout(() => urlInput.focus(), 40);
     });
 }
+['room-url', 'room-anchor', 'room-ip'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', updateAddRoomPathPreview);
+});
+['edit-anchor', 'edit-ip'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', updateEditRoomPathPreview);
+});
 if (cancelAddRoomBtn && addRoomModal) {
     cancelAddRoomBtn.addEventListener('click', () => addRoomModal.classList.remove('show'));
 }
@@ -1746,6 +1904,7 @@ document.getElementById('room-form').addEventListener('submit', async (event) =>
     const payload = {
         url: document.getElementById('room-url').value.trim(),
         anchor: document.getElementById('room-anchor').value.trim(),
+        ip: (document.getElementById('room-ip')?.value || '').trim(),
         quality: document.getElementById('room-quality').value
     };
     try {
@@ -1758,6 +1917,7 @@ document.getElementById('room-form').addEventListener('submit', async (event) =>
         if (currentTab !== 'monitor') switchTab('monitor');
         setAlert('新增监控成功 🎉');
         document.getElementById('room-form').reset();
+        updateAddRoomPathPreview();
         await refreshAll();
     } catch (error) {
         setAlert(error.message, 'error');
@@ -1768,13 +1928,14 @@ document.getElementById('edit-form').addEventListener('submit', async (event) =>
     event.preventDefault();
     const url = document.getElementById('edit-url').value;
     const anchor = document.getElementById('edit-anchor').value.trim();
+    const ip = (document.getElementById('edit-ip')?.value || '').trim();
     const quality = document.getElementById('edit-quality').value;
 
     try {
         await fetchJSON('/api/rooms/update', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url, anchor, quality })
+            body: JSON.stringify({ url, anchor, ip, quality })
         });
         setAlert('更新成功 ✅', 'success', editAlert);
         setTimeout(() => {
@@ -1864,11 +2025,13 @@ document.getElementById('batch-delete-btn').addEventListener('click', batchDelet
 document.getElementById('room-search').addEventListener('input', () => renderRooms(cachedRooms));
 document.getElementById('room-platform-filter').addEventListener('change', () => renderRooms(cachedRooms));
 document.getElementById('room-status-filter').addEventListener('change', () => renderRooms(cachedRooms));
-document.getElementById('room-group-by-platform').addEventListener('change', () => renderRooms(cachedRooms));
+document.getElementById('room-group-mode').addEventListener('change', () => renderRooms(cachedRooms));
 
 document.getElementById('open-import-btn').addEventListener('click', () => {
     importAlert.innerHTML = '';
     document.getElementById('import-text').value = '';
+    const importIpEl = document.getElementById('import-ip');
+    if (importIpEl) importIpEl.value = '';
     importModal.classList.add('show');
 });
 document.getElementById('cancel-import-btn').addEventListener('click', () => importModal.classList.remove('show'));
@@ -1877,6 +2040,7 @@ document.getElementById('import-form').addEventListener('submit', async (event) 
     event.preventDefault();
     const text = document.getElementById('import-text').value;
     const quality = document.getElementById('import-quality').value;
+    const ip = (document.getElementById('import-ip')?.value || '').trim();
     const btn = document.getElementById('submit-import-btn');
     btn.disabled = true;
     btn.textContent = '导入中...';
@@ -1884,7 +2048,7 @@ document.getElementById('import-form').addEventListener('submit', async (event) 
         const data = await fetchJSON('/api/rooms/batch/import', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ text, quality })
+            body: JSON.stringify({ text, quality, ip })
         });
         const r = data.result;
         const summary = `成功导入 ${r.added_count} 个，跳过重复 ${r.skipped_count} 个${r.error_count ? `，格式无效 ${r.error_count} 个` : ''}`;
@@ -1972,6 +2136,8 @@ basicSettingsForm.addEventListener('submit', async (event) => {
             delay_seconds: Number(document.getElementById('bs-delay').value),
             default_quality: document.getElementById('bs-quality').value,
             video_format: document.getElementById('bs-format').value,
+            folder_layout: document.getElementById('bs-folder-layout')?.value || 'ip_first',
+            folder_by_time: Boolean(document.getElementById('bs-folder-by-time')?.checked),
             split_seconds: Number(document.getElementById('bs-split-seconds').value),
             disk_limit_gb: Number(document.getElementById('bs-disk-limit').value),
             max_threads: Number(document.getElementById('bs-max-threads').value),
@@ -1992,6 +2158,7 @@ basicSettingsForm.addEventListener('submit', async (event) => {
         });
         basicSettingsDirty = false;
         renderBasicSettings(data.settings);
+        renderRooms(cachedRooms);
         setAlert('常用设置已保存，将在 3 秒内自动热生效 ✅', 'success', basicSettingsAlert);
     } catch (error) {
         setAlert(`保存失败: ${error.message}`, 'error', basicSettingsAlert);

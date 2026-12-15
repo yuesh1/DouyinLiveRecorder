@@ -45,14 +45,22 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .storage_layout import (
+    LAYOUT_IP_FIRST,
+    LAYOUT_PLATFORM_FIRST,
+    normalize_folder_layout,
+    normalize_platform_folder,
+)
+
 __all__ = ["NasArchive", "ArchiveError", "ArchiveLocked", "canonical_platform", "safe_segment"]
 
 PLATFORM_ALIASES = {
     "抖音直播": "douyin", "抖音": "douyin",
     "快手直播": "kuaishou", "快手": "kuaishou",
+    "小红书直播": "xiaohongshu", "小红书": "xiaohongshu", "xhs": "xiaohongshu",
     "视频号": "wxchannels", "微信视频号": "wxchannels", "weixin": "wxchannels", "wechat": "wxchannels",
 }
-VALID_PLATFORMS = ("douyin", "kuaishou", "wxchannels")
+VALID_PLATFORMS = ("douyin", "kuaishou", "xiaohongshu", "wxchannels")
 
 STATE_QUEUED = "queued"          # intent persisted, file not yet in ready/
 STATE_ARCHIVED = "archived"      # file is in ready/; deliveries may be pending
@@ -199,12 +207,14 @@ class NasArchive:
     def __init__(self, root: Path, routes: dict[str, list[str]], rclone_config: Path | None = None,
                  *, categories: dict[str, str] | None = None, targets: dict[str, str] | None = None,
                  rclone_bin: str = "rclone", backoff_base: float = BACKOFF_BASE_SECONDS,
-                 output_folder: str = "", upload_enabled: bool = True):
+                 output_folder: str = "", upload_enabled: bool = True,
+                 layout: str = LAYOUT_PLATFORM_FIRST):
         self.root = Path(root).expanduser().resolve()
         self.work_dir = self.root / "recording"
         self.ready_dir = self.root / "ready"
         self.output_folder = output_folder
         self.upload_enabled = upload_enabled
+        self.layout = normalize_folder_layout(layout) if layout else LAYOUT_PLATFORM_FIRST
         self.state_dir = self.root / "state"
         self.db_path = self.state_dir / "nas_archive.sqlite3"
         self.rclone_config = Path(rclone_config).expanduser() if rclone_config else None
@@ -404,11 +414,17 @@ class NasArchive:
         digest.update(source.name.encode("utf-8", "surrogatepass"))
         return digest.hexdigest()[:24]
 
-    def _relative_path(self, platform: str, anchor: str, day: str, name: str, artifact_id: str) -> str:
+    def _relative_path(self, platform: str, anchor: str, day: str, name: str, artifact_id: str,
+                       *, ip: str | None = None) -> str:
         stem = Path(name).stem
         suffix = Path(name).suffix
         file_name = f"{safe_segment(stem, 'video')}-{artifact_id}{suffix.lower()}"
-        parts = (safe_segment(platform, "_platform"), safe_segment(anchor, "_unknown"), day, file_name)
+        if self.layout == LAYOUT_IP_FIRST:
+            ip_seg = safe_segment(ip or anchor, "_unknown")
+            plat_seg = safe_segment(normalize_platform_folder(platform), "_platform")
+            parts = (ip_seg, plat_seg, day, file_name)
+        else:
+            parts = (safe_segment(platform, "_platform"), safe_segment(anchor, "_unknown"), day, file_name)
         return "/".join((self.output_folder, *parts) if self.output_folder else parts)
 
     @staticmethod
@@ -418,7 +434,7 @@ class NasArchive:
         return datetime.now().strftime("%Y-%m-%d")
 
     def publish(self, source: Path, platform: str, anchor: str, *, artifact_id: str | None = None,
-                recorded_at: str | None = None) -> None:
+                recorded_at: str | None = None, ip: str | None = None) -> None:
         """Validate ``source``, durably record the intent, and publish it to NAS.
 
         Raises ``ValueError`` when the source lies outside ``work_dir``, is not
@@ -441,7 +457,7 @@ class NasArchive:
             artifact_id = self._artifact_id(source, stat.st_size, stat.st_mtime, recorded_at, platform, anchor)
         artifact_id = safe_segment(str(artifact_id), "artifact")
         day = self._day_for(recorded_at)
-        rel_path = self._relative_path(platform, anchor, day, source.name, artifact_id)
+        rel_path = self._relative_path(platform, anchor, day, source.name, artifact_id, ip=ip)
         rule, targets = self.route_for(platform, anchor)
         now = _utc_now()
         with self._write_lock:

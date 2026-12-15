@@ -10,6 +10,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .lifecycle import atomic_write_lines
+from .storage_layout import (
+    FOLDER_LAYOUT_CHOICES,
+    LAYOUT_IP_FIRST,
+    LAYOUT_PLATFORM_FIRST,
+    folder_layout_to_ini,
+    normalize_folder_layout,
+)
 
 
 QUALITY_CHOICES = ("原画", "蓝光", "超清", "高清", "标清", "流畅")
@@ -196,6 +203,8 @@ def read_basic_settings(
         "delay_seconds": as_int(get_opt("录制设置", "循环时间(秒)", "600"), 600),
         "default_quality": quality,
         "video_format": fmt,
+        "folder_layout": normalize_folder_layout(get_opt("录制设置", "保存目录结构(ip优先/平台优先)", "ip优先")),
+        "folder_by_time": as_bool(get_opt("录制设置", "保存文件夹是否以时间区分", "否"), False),
         "split_enabled": as_bool(get_opt("录制设置", "分段录制是否开启", "是"), True),
         "split_seconds": as_int(get_opt("录制设置", "视频分段时间(秒)", "1800"), 1800),
         "convert_to_mp4": as_bool(get_opt("录制设置", "录制完成后自动转为mp4格式", "是"), True),
@@ -260,6 +269,13 @@ def update_basic_settings(
         if fmt not in VIDEO_FORMAT_CHOICES:
             raise ValueError(f"不支持的视频保存格式: {fmt}")
         rec_updates["视频保存格式ts|mkv|flv|mp4|mp3音频|m4a音频"] = fmt
+    if "folder_layout" in payload:
+        raw_layout = str(payload["folder_layout"] or "").strip().lower()
+        if raw_layout not in (LAYOUT_IP_FIRST, LAYOUT_PLATFORM_FIRST, "ip优先", "平台优先"):
+            raise ValueError(f"不支持的目录结构模式: {payload['folder_layout']}")
+        rec_updates["保存目录结构(ip优先/平台优先)"] = folder_layout_to_ini(raw_layout)
+    if "folder_by_time" in payload:
+        rec_updates["保存文件夹是否以时间区分"] = parse_bool_zh(payload["folder_by_time"])
     if "split_enabled" in payload:
         rec_updates["分段录制是否开启"] = parse_bool_zh(payload["split_enabled"])
     if "split_seconds" in payload:

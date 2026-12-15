@@ -791,6 +791,36 @@ tbody tr:last-child td {
 .platform-tiktok { background: rgba(45, 212, 191, 0.18); color: #5eead4; }
 .platform-youtube { background: rgba(220, 38, 38, 0.18); color: #fca5a5; }
 .platform-twitch { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; }
+.platform-wechat { background: rgba(34, 197, 94, 0.18); color: #86efac; }
+
+.ip-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    white-space: nowrap;
+    background: var(--od-brand-soft);
+    color: #c7d2fe;
+    border: 1px solid rgba(113, 112, 255, 0.24);
+}
+
+.field-hint {
+    margin-top: 5px;
+    font-size: 0.76rem;
+    color: var(--od-text-tertiary);
+    min-height: 1.1em;
+}
+
+.path-chip {
+    display: inline-block;
+    margin-top: 3px;
+    font-size: 0.73rem;
+    color: var(--od-text-quaternary);
+    font-family: var(--od-font-mono);
+}
 
 /* =========================== Alerts =========================== */
 .alert {
