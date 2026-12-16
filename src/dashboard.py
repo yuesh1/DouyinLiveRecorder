@@ -109,6 +109,7 @@ class DashboardState:
     qr_login: QRLoginManager | None = None
     on_urls_stopped: Callable[[List[str]], None] | None = None
     on_urls_resumed: Callable[[List[str]], None] | None = None
+    live_webhook: Any | None = None
     config_file_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def get_qr_login(self) -> QRLoginManager:
@@ -1063,7 +1064,7 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
             cookie_monitor = self.state.cookie_monitor
             disk_usage = self.state.get_disk_usage()
             free_gb = disk_guard.last_free_gb if (disk_guard is not None and disk_guard.last_free_gb is not None) else disk_usage.get("free_gb")
-            return self._json_response({
+            status_payload = {
                 "monitoring": self.state.monitoring_getter(),
                 "nas_enabled": self.state.nas_archive is not None,
                 "wx_enabled": self.state.wx_recorder is not None,
@@ -1076,7 +1077,10 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 "disk_used_percent": disk_usage.get("used_percent"),
                 "cookie_alerts": cookie_monitor.alert_count() if cookie_monitor is not None else 0,
                 "timestamp": datetime.datetime.now().isoformat(),
-            })
+            }
+            if self.state.live_webhook is not None:
+                status_payload["live_webhook"] = self.state.live_webhook.status()
+            return self._json_response(status_payload)
         if parsed.path == "/api/recordings":
             return self._json_response({"recordings": self.state.list_recordings()})
 

@@ -48,6 +48,7 @@ _SECRET_KEY_PATTERN = re.compile(
 _CREDENTIAL_URL_PATTERN = re.compile(r"https?://[^\s/]*@", re.I)
 _LOG_SECRET_PATTERNS = (
     (re.compile(r"(?i)(access_token|token|password|passwd|secret|sendkey|key)=([^&\s]+)"), r"\1=***"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1***"),
     (re.compile(r"(?i)(cookie\s*[:=]\s*)([^\r\n]+)"), r"\1***"),
     (re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@"), r"\1\2:***@"),
     (re.compile(r"(?i)\bscx-\d+-[A-Za-z0-9_-]+"), "scx-***"),

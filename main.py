@@ -36,6 +36,7 @@ from src.cookie_health import CookieHealthMonitor
 from src.dashboard import DashboardServer, DashboardState
 from src.dashboard_auth import DashboardAuth
 from src.lifecycle import RoomHealthTracker, RoomLifecycleController, atomic_write_lines, normalize_url
+from src.live_webhook import LiveSessionWebhookManager
 from src.nas_recording import finalize_native_recording
 from src.proxy import ProxyDetector
 from src.retention import execute_retention_cleanup, read_retention_policy
@@ -183,6 +184,15 @@ webdav_uploader = WebDavUploader(
     base_dir_getter=lambda: record_root_dir or os.path.abspath(default_path),
     logger=logger,
 )
+live_webhook = LiveSessionWebhookManager.from_env(
+    state_file=Path(backup_dir) / "live_webhook_sessions.json",
+    logger=logger,
+)
+if live_webhook.enabled:
+    logger.info(
+        f"LiveWebhook 已启用: target={live_webhook.status()['target']} "
+        f"secret_configured={live_webhook.status()['secret_configured']}"
+    )
 
 
 def schedule_webdav_upload(target_path: str) -> None:
@@ -263,6 +273,7 @@ def perform_graceful_shutdown() -> None:
         callbacks.append(nas_archive.stop)
     if dashboard_server is not None:
         callbacks.append(dashboard_server.stop)
+    callbacks.append(live_webhook.stop)
     shutdown_coordinator.wait_and_cleanup(
         stop_callbacks=tuple(callbacks),
         logger=logger,
@@ -276,6 +287,8 @@ def on_dashboard_urls_stopped(urls: list[str]) -> None:
         norm = normalize_url(url)
         if norm and norm not in url_comments:
             url_comments.append(norm)
+        if not shutdown_coordinator.is_shutting_down:
+            live_webhook.on_live_ended(url)
 
 
 def on_dashboard_urls_resumed(urls: list[str]) -> None:
@@ -397,7 +410,7 @@ def get_startup_info(system_type: str):
 
 
 def segment_video(converts_file_path: str, segment_save_file_path: str, segment_format: str, segment_time: str,
-                  is_original_delete: bool = True) -> None:
+                  is_original_delete: bool = True, record_url: str = "") -> None:
     try:
         if os.path.exists(converts_file_path) and os.path.getsize(converts_file_path) > 0:
             ffmpeg_command = [
@@ -416,6 +429,8 @@ def segment_video(converts_file_path: str, segment_save_file_path: str, segment_
             _output = subprocess.check_output(
                 ffmpeg_command, stderr=subprocess.STDOUT, startupinfo=get_startup_info(os_type)
             )
+            if record_url:
+                live_webhook.record_output_file(record_url, segment_save_file_path, base_dir=record_root_dir)
             schedule_webdav_upload(segment_save_file_path)
             if is_original_delete:
                 time.sleep(1)
@@ -427,7 +442,7 @@ def segment_video(converts_file_path: str, segment_save_file_path: str, segment_
         logger.error(f'An unknown error occurred: {e}')
 
 
-def converts_mp4(converts_file_path: str, is_original_delete: bool = True) -> None:
+def converts_mp4(converts_file_path: str, is_original_delete: bool = True, record_url: str = "") -> None:
     try:
         if os.path.exists(converts_file_path) and os.path.getsize(converts_file_path) > 0:
             target_file = converts_file_path.rsplit('.', maxsplit=1)[0] + ".mp4"
@@ -453,6 +468,8 @@ def converts_mp4(converts_file_path: str, is_original_delete: bool = True) -> No
             _output = subprocess.check_output(
                 ffmpeg_command, stderr=subprocess.STDOUT, startupinfo=get_startup_info(os_type)
             )
+            if record_url:
+                live_webhook.record_output_file(record_url, target_file, base_dir=record_root_dir)
             schedule_webdav_upload(target_file)
             if is_original_delete:
                 time.sleep(1)
@@ -757,6 +774,7 @@ def direct_download_stream(source_url: str, save_path: str, record_name: str, li
             if session.get('nas_platform'):
                 finish_nas_recording(save_path, session)
             elif not interrupted:
+                live_webhook.record_output_file(live_url, save_path, base_dir=record_root_dir)
                 schedule_webdav_upload(save_path)
             if interrupted:
                 clear_record_info(record_name, live_url)
@@ -872,9 +890,17 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
                         prefix = os.path.basename(save_file_path).rsplit('_', maxsplit=1)[0]
                         for path in file_paths:
                             if prefix in path:
-                                threading.Thread(target=converts_mp4, args=(path, delete_origin_file)).start()
+                                threading.Thread(
+                                    target=converts_mp4,
+                                    args=(path, delete_origin_file),
+                                    kwargs={"record_url": record_url},
+                                ).start()
                     else:
-                        threading.Thread(target=converts_mp4, args=(save_file_path, delete_origin_file)).start()
+                        threading.Thread(
+                            target=converts_mp4,
+                            args=(save_file_path, delete_origin_file),
+                            kwargs={"record_url": record_url},
+                        ).start()
                 print(f"\n{record_name} {stop_time} 直播录制完成\n")
 
                 if script_command:
@@ -904,6 +930,7 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
                 if nas_recording:
                     finish_nas_recording(save_file_path, session, convert=True)
                 elif upload_original:
+                    live_webhook.record_output_file(record_url, save_file_path, base_dir=record_root_dir)
                     schedule_webdav_upload(save_file_path)
 
             else:
@@ -1616,6 +1643,8 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                 stall_reconnect_urls.discard(record_url)
                             print(f"\r{record_name} 等待直播... ")
 
+                            live_webhook.on_live_ended(record_url)
+
                             if start_pushed:
                                 if over_show_push:
                                     push_content = "直播间状态更新：[直播间名称] 直播已结束！时间：[时间]"
@@ -1634,6 +1663,13 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                         else:
                             content = f"\r{record_name} 正在直播中..."
                             print(content)
+
+                            live_webhook.on_live_started(
+                                record_url,
+                                platform=platform,
+                                anchor_name=anchor_name,
+                                title=str(port_info.get('title') or '').strip(),
+                            )
 
                             if live_status_push and not start_pushed:
                                 if begin_show_push:
@@ -1970,12 +2006,14 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                                 segment_video(
                                                     save_file_path, seg_file_path,
                                                     segment_format='mp4', segment_time=split_time,
-                                                    is_original_delete=delete_origin_file
+                                                    is_original_delete=delete_origin_file,
+                                                    record_url=record_url,
                                                 )
                                             else:
                                                 threading.Thread(
                                                     target=converts_mp4,
-                                                    args=(save_file_path, delete_origin_file)
+                                                    args=(save_file_path, delete_origin_file),
+                                                    kwargs={"record_url": record_url},
                                                 ).start()
 
                                         elif not nas_archive and split_video_by_time:
@@ -1983,7 +2021,8 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                             segment_video(
                                                 save_file_path, seg_file_path,
                                                 segment_format='flv', segment_time=split_time,
-                                                is_original_delete=delete_origin_file
+                                                is_original_delete=delete_origin_file,
+                                                record_url=record_url,
                                             )
                                     except Exception as e:
                                         logger.error(f"转码失败: {e} ")
@@ -2418,6 +2457,7 @@ if nas_config_path:
                 nas_archive, settings['wechat_url'], settings.get('wechat_poll_seconds', 60), logger=logger,
             )
         nas_archive.start()
+        live_webhook.configure_state_file(nas_archive.state_dir / "live_webhook_sessions.json")
         if wx_recorder:
             wx_recorder.start()
     except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
@@ -2633,6 +2673,7 @@ while True:
                 test_push_fn=test_push_channels,
                 on_urls_stopped=on_dashboard_urls_stopped,
                 on_urls_resumed=on_dashboard_urls_resumed,
+                live_webhook=live_webhook,
             )
             dashboard_server = DashboardServer(dashboard_state, web_console_host, web_console_port, static_dir)
             dashboard_server.start()

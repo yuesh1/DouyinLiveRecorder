@@ -1,0 +1,354 @@
+# -*- coding: utf-8 -*-
+import datetime
+import io
+import json
+import os
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest.mock import patch
+
+from src.config_store import sanitize_log_line
+from src.live_webhook import (
+    LiveSessionWebhookManager,
+    build_external_session_id,
+    build_recording_url,
+)
+
+
+class _FakeHttpResp:
+    def __init__(self, status: int = 200, body: dict | str | None = None):
+        self.status = status
+        if body is None:
+            raw = "{}"
+        elif isinstance(body, str):
+            raw = body
+        else:
+            raw = json.dumps(body, ensure_ascii=False)
+        self._raw = raw.encode("utf-8")
+
+    def getcode(self):
+        return self.status
+
+    def read(self):
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class _RecordingOpener:
+    def __init__(self, responses=None):
+        self.requests = []
+        self._responses = list(responses or [])
+
+    def open(self, req, timeout=10):
+        self.requests.append({
+            "url": req.full_url,
+            "method": req.get_method(),
+            "headers": {k.lower(): v for k, v in req.header_items()},
+            "body": json.loads(req.data.decode("utf-8")),
+            "timeout": timeout,
+        })
+        if self._responses:
+            nxt = self._responses.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+        return _FakeHttpResp(200, {"ok": True})
+
+
+class TestLiveSessionWebhook(unittest.TestCase):
+    def test_build_external_session_id_formats(self):
+        ts = datetime.datetime(2026, 12, 16, 20, 0, 5)
+        self.assertEqual(
+            build_external_session_id("https://live.douyin.com/011011CZ", "抖音直播", started_at=ts),
+            "douyin-011011CZ-20261216200005",
+        )
+        self.assertEqual(
+            build_external_session_id("https://live.kuaishou.com/u/Anchor_88", "快手直播", started_at=ts),
+            "kuaishou-Anchor_88-20261216200005",
+        )
+        self.assertEqual(
+            build_external_session_id("https://www.xiaohongshu.com/user/profile/5f9988", "小红书直播", started_at=ts),
+            "xiaohongshu-5f9988-20261216200005",
+        )
+
+    def test_build_recording_url_variants(self):
+        self.assertEqual(build_recording_url("罗天行/抖音/clip.mp4", ""), "")
+        self.assertEqual(build_recording_url("罗天行/抖音/clip.mp4", "/local/path"), "")
+        self.assertEqual(
+            build_recording_url("罗天行/抖音/clip 01.mp4", "https://files.example.test/live"),
+            "https://files.example.test/live/%E7%BD%97%E5%A4%A9%E8%A1%8C/%E6%8A%96%E9%9F%B3/clip%2001.mp4",
+        )
+        self.assertEqual(
+            build_recording_url("ip/douyin/a.mp4", "https://rec.example.test/download?path="),
+            "https://rec.example.test/download?path=ip%2Fdouyin%2Fa.mp4",
+        )
+        self.assertEqual(
+            build_recording_url("ip/douyin/a.mp4", "https://rec.example.test/play/{path}?raw=1"),
+            "https://rec.example.test/play/ip/douyin/a.mp4?raw=1",
+        )
+
+    def test_started_and_ended_payloads_match_contract_and_deduplicate(self):
+        opener = _RecordingOpener()
+        secret = "test-webhook-secret-token-998877"
+        webhook_url = "https://webhook.example.test/api/webhooks/live-sessions"
+        fixed_now = [datetime.datetime(2026, 12, 16, 20, 0, 0)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = LiveSessionWebhookManager(
+                url=webhook_url,
+                secret=secret,
+                state_file=Path(tmp) / "sessions.json",
+                opener=opener,
+                sleep_fn=lambda _: None,
+                now_fn=lambda: fixed_now[0],
+            )
+            try:
+                sid1 = mgr.on_live_started(
+                    "https://live.douyin.com/011011CZ",
+                    platform="抖音直播",
+                    anchor_name="测试主播",
+                    title="晚间精选好物专场",
+                )
+                # 推进时间后再次触发（含尾斜杠差异）：不得重复发 started，且必须复用旧 externalSessionId
+                fixed_now[0] = datetime.datetime(2026, 12, 16, 20, 5, 30)
+                sid_dup = mgr.on_live_started(
+                    "https://live.douyin.com/011011CZ/",
+                    platform="抖音直播",
+                    anchor_name="测试主播",
+                    title="晚间精选好物专场",
+                )
+                self.assertEqual(sid1, "douyin-011011CZ-20261216200000")
+                self.assertEqual(sid_dup, sid1)
+
+                # 未配置 LIVE_WEBHOOK_RECORDING_BASE_URL 时，ended 不携带无效 recordingUrl
+                ended_sid = mgr.on_live_ended("https://live.douyin.com/011011CZ")
+                self.assertEqual(ended_sid, sid1)
+                # 重复关播回调是幂等无操作
+                self.assertIsNone(mgr.on_live_ended("https://live.douyin.com/011011CZ"))
+
+                self.assertTrue(mgr.flush(timeout=3.0))
+            finally:
+                mgr.stop()
+
+        self.assertEqual(len(opener.requests), 2)
+
+        req_start, req_end = opener.requests
+        self.assertEqual(req_start["url"], webhook_url)
+        self.assertEqual(req_start["method"], "POST")
+        self.assertEqual(req_start["headers"]["authorization"], f"Bearer {secret}")
+        self.assertIn("application/json", req_start["headers"]["content-type"])
+        self.assertEqual(
+            req_start["body"],
+            {
+                "event": "started",
+                "liveUrl": "https://live.douyin.com/011011CZ",
+                "title": "晚间精选好物专场",
+                "externalSessionId": "douyin-011011CZ-20261216200000",
+            },
+        )
+
+        self.assertEqual(req_end["url"], webhook_url)
+        self.assertEqual(req_end["headers"]["authorization"], f"Bearer {secret}")
+        self.assertEqual(
+            req_end["body"],
+            {
+                "event": "ended",
+                "liveUrl": "https://live.douyin.com/011011CZ",
+                "externalSessionId": "douyin-011011CZ-20261216200000",
+            },
+        )
+        self.assertNotIn("recordingUrl", req_end["body"])
+
+    def test_ended_includes_recording_url_when_base_url_configured(self):
+        opener = _RecordingOpener()
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_root = Path(tmp) / "downloads"
+            video_path = dl_root / "罗天行" / "抖音" / "罗天行_2026-12-16_20-00-00.mp4"
+            video_path.parent.mkdir(parents=True, exist_ok=True)
+            video_path.write_bytes(b"mp4")
+
+            mgr = LiveSessionWebhookManager(
+                url="https://webhook.example.test/api/webhooks/live-sessions",
+                secret="secret-abc",
+                recording_base_url="https://pan.example.test/live",
+                opener=opener,
+                sleep_fn=lambda _: None,
+            )
+            try:
+                sid = mgr.on_live_started(
+                    "https://live.douyin.com/WelcomeManzuo",
+                    platform="抖音直播",
+                    anchor_name="罗天行",
+                    title="",
+                )
+                mgr.record_output_file(
+                    "https://live.douyin.com/WelcomeManzuo",
+                    str(video_path),
+                    base_dir=str(dl_root),
+                )
+                mgr.on_live_ended("https://live.douyin.com/WelcomeManzuo")
+                self.assertTrue(mgr.flush(timeout=3.0))
+            finally:
+                mgr.stop()
+
+        self.assertEqual(len(opener.requests), 2)
+        # 标题为空时回退为主播名
+        self.assertEqual(opener.requests[0]["body"]["title"], "罗天行")
+        self.assertEqual(opener.requests[1]["body"]["externalSessionId"], sid)
+        self.assertEqual(
+            opener.requests[1]["body"]["recordingUrl"],
+            "https://pan.example.test/live/%E7%BD%97%E5%A4%A9%E8%A1%8C/%E6%8A%96%E9%9F%B3/"
+            "%E7%BD%97%E5%A4%A9%E8%A1%8C_2026-12-16_20-00-00.mp4",
+        )
+
+    def test_state_persists_across_restart_without_duplicate_start(self):
+        opener1 = _RecordingOpener()
+        opener2 = _RecordingOpener()
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "live_webhook_sessions.json"
+            mgr1 = LiveSessionWebhookManager(
+                url="https://webhook.example.test/api/webhooks/live-sessions",
+                secret="secret-restart",
+                state_file=state_file,
+                opener=opener1,
+                sleep_fn=lambda _: None,
+            )
+            try:
+                sid = mgr1.on_live_started(
+                    "https://live.douyin.com/011011CZ",
+                    platform="抖音直播",
+                    title="重启前开播",
+                )
+                self.assertTrue(mgr1.flush(timeout=3.0))
+            finally:
+                mgr1.stop()
+
+            self.assertTrue(state_file.is_file())
+            self.assertEqual(len(opener1.requests), 1)
+
+            # 模拟容器重启：加载同一状态文件
+            mgr2 = LiveSessionWebhookManager(
+                url="https://webhook.example.test/api/webhooks/live-sessions",
+                secret="secret-restart",
+                state_file=state_file,
+                opener=opener2,
+                sleep_fn=lambda _: None,
+            )
+            try:
+                resumed_sid = mgr2.on_live_started(
+                    "https://live.douyin.com/011011CZ",
+                    platform="抖音直播",
+                    title="重启后仍在直播",
+                )
+                self.assertEqual(resumed_sid, sid)
+                self.assertTrue(mgr2.flush(timeout=3.0))
+                # 仍在直播，不补发重复 started
+                self.assertEqual(len(opener2.requests), 0)
+
+                ended_sid = mgr2.on_live_ended("https://live.douyin.com/011011CZ")
+                self.assertEqual(ended_sid, sid)
+                self.assertTrue(mgr2.flush(timeout=3.0))
+            finally:
+                mgr2.stop()
+
+        self.assertEqual(len(opener2.requests), 1)
+        self.assertEqual(opener2.requests[0]["body"]["event"], "ended")
+        self.assertEqual(opener2.requests[0]["body"]["externalSessionId"], sid)
+
+    def test_retries_on_5xx_and_no_retry_on_4xx_and_redacts_secret(self):
+        secret = "SuperSecretBearerTokenXYZ12345"
+        err_502 = urllib.error.HTTPError(
+            url="https://webhook.example.test/api/webhooks/live-sessions",
+            code=502,
+            msg="Bad Gateway",
+            hdrs={},
+            fp=io.BytesIO(b"upstream unavailable"),
+        )
+        err_401 = urllib.error.HTTPError(
+            url="https://webhook.example.test/api/webhooks/live-sessions",
+            code=401,
+            msg="Unauthorized",
+            hdrs={},
+            fp=io.BytesIO(f"bad token {secret}".encode("utf-8")),
+        )
+        opener = _RecordingOpener(responses=[err_502, _FakeHttpResp(200, {"ok": True}), err_401])
+        sleeps = []
+
+        mgr = LiveSessionWebhookManager(
+            url="https://webhook.example.test/api/webhooks/live-sessions",
+            secret=secret,
+            max_retries=3,
+            opener=opener,
+            sleep_fn=sleeps.append,
+        )
+        try:
+            mgr.on_live_started("https://live.douyin.com/011011CZ", platform="抖音直播", title="T1")
+            mgr.on_live_ended("https://live.douyin.com/011011CZ")
+            self.assertTrue(mgr.flush(timeout=3.0))
+            st = mgr.status()
+        finally:
+            mgr.stop()
+
+        # started: 502 -> 重试 1 次成功（共 2 次）；ended: 401 -> 不重试（共 1 次）
+        self.assertEqual(len(opener.requests), 3)
+        self.assertEqual(len(sleeps), 1)
+        self.assertEqual(st["delivered_count"], 1)
+        self.assertEqual(st["failed_count"], 1)
+        self.assertTrue(st["secret_configured"])
+        self.assertNotIn(secret, json.dumps(st, ensure_ascii=False))
+
+        # 验证 config_store 日志脱敏也会遮蔽 Bearer token
+        sanitized = sanitize_log_line(f"Authorization: Bearer {secret} status=401")
+        self.assertNotIn(secret, sanitized)
+        self.assertIn("Bearer ***", sanitized)
+
+    def test_disabled_when_env_url_empty(self):
+        opener = _RecordingOpener()
+        with patch.dict(os.environ, {"LIVE_WEBHOOK_URL": "", "LIVE_WEBHOOK_SECRET": ""}, clear=False):
+            mgr = LiveSessionWebhookManager.from_env(opener=opener)
+        self.assertFalse(mgr.enabled)
+        self.assertIsNone(mgr.on_live_started("https://live.douyin.com/011011CZ", platform="抖音直播"))
+        self.assertIsNone(mgr.on_live_ended("https://live.douyin.com/011011CZ"))
+        self.assertEqual(opener.requests, [])
+        mgr.stop()
+
+    def test_next_broadcast_after_end_gets_new_session_id(self):
+        opener = _RecordingOpener()
+        clock = [datetime.datetime(2026, 12, 16, 10, 0, 0)]
+        mgr = LiveSessionWebhookManager(
+            url="https://webhook.example.test/api/webhooks/live-sessions",
+            secret="secret-next",
+            opener=opener,
+            sleep_fn=lambda _: None,
+            now_fn=lambda: clock[0],
+        )
+        try:
+            sid1 = mgr.on_live_started("https://live.douyin.com/011011CZ", platform="抖音直播", title="早场")
+            mgr.on_live_ended("https://live.douyin.com/011011CZ")
+            clock[0] = datetime.datetime(2026, 12, 16, 20, 0, 0)
+            sid2 = mgr.on_live_started("https://live.douyin.com/011011CZ", platform="抖音直播", title="晚场")
+            mgr.on_live_ended("https://live.douyin.com/011011CZ")
+            self.assertTrue(mgr.flush(timeout=3.0))
+        finally:
+            mgr.stop()
+
+        self.assertNotEqual(sid1, sid2)
+        self.assertEqual(
+            [r["body"]["event"] for r in opener.requests],
+            ["started", "ended", "started", "ended"],
+        )
+        self.assertEqual(opener.requests[0]["body"]["externalSessionId"], sid1)
+        self.assertEqual(opener.requests[1]["body"]["externalSessionId"], sid1)
+        self.assertEqual(opener.requests[2]["body"]["externalSessionId"], sid2)
+        self.assertEqual(opener.requests[3]["body"]["externalSessionId"], sid2)
+
+
+if __name__ == "__main__":
+    unittest.main()
