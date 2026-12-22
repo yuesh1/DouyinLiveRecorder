@@ -30,9 +30,10 @@ import requests
 if TYPE_CHECKING:
     from src.nas_archive import NasArchive
 
-__all__ = ["WechatRecorder"]
+__all__ = ["WechatRecorder", "build_wechat_live_url"]
 
 PLATFORM = "wxchannels"
+WECHAT_LIVE_URL_PREFIX = "https://channels.weixin.qq.com/"
 
 # 上游下载任务状态（v261106 internal/database/model/download_task.go）。
 TASK_STATUS_FINISHED = 5
@@ -133,10 +134,24 @@ def _safe_suffix(name: Any, file_type: str) -> str:
     return ".mp4" if file_type == "video" else ".m4a"
 
 
+def build_wechat_live_url(account: str) -> str:
+    """将视频号账号规范化为结构化 Webhook 使用的稳定 liveUrl。"""
+    normalized = WechatRecorder._normalize_account(account)
+    return f"{WECHAT_LIVE_URL_PREFIX}{normalized}"
+
+
 class WechatRecorder:
     """管理视频号房间并把完成的直播成品交给 NAS 归档。"""
 
-    def __init__(self, archive: NasArchive, base_url: str, poll_seconds: int = 60, *, logger=None):
+    def __init__(
+        self,
+        archive: NasArchive,
+        base_url: str,
+        poll_seconds: int = 60,
+        *,
+        logger=None,
+        live_webhook=None,
+    ):
         if archive is None:
             raise ValueError("NAS 归档实例不能为空")
         raw_base = str(base_url or "").strip()
@@ -158,6 +173,7 @@ class WechatRecorder:
             raise TypeError(f"poll_seconds 必须是整数: {poll_seconds!r}") from exc
         self._poll_seconds = min(max(self._poll_seconds, MIN_POLL_SECONDS), MAX_POLL_SECONDS)
         self._logger = logger
+        self._live_webhook = live_webhook
 
         self._root = Path(archive.root)
         self._work_dir = Path(archive.work_dir)
@@ -304,6 +320,7 @@ class WechatRecorder:
                 raise KeyError(f"该视频号未在监控列表中: {normalized}")
             self._db.execute("DELETE FROM wx_rooms WHERE account = ?", (normalized,))
             self._db.commit()
+        self._notify_live_ended(normalized)
 
     def set_enabled(self, account: str, enabled: bool) -> None:
         """启停房间监控；房间不存在时抛出 KeyError。"""
@@ -322,6 +339,8 @@ class WechatRecorder:
                 (1 if enabled else 0, status, now, normalized),
             )
             self._db.commit()
+        if not enabled:
+            self._notify_live_ended(normalized)
 
     @staticmethod
     def _normalize_account(account: Any) -> str:
@@ -382,12 +401,18 @@ class WechatRecorder:
         if live is None:
             # 未开播：从未提交的任务作废；其余状态由在场任务推导。
             self._abandon_pending_jobs(account)
+            self._notify_live_ended(account)
             status, error = self._status_without_live(account)
             self._set_room(account, status, error)
             return
 
         live_id = live["live_id"]
         anchor = self._room_anchor(account)
+        self._notify_live_started(
+            account,
+            anchor=anchor,
+            title=str(live.get("title") or "").strip(),
+        )
         job = self._job(account, live_id)
         if job is None:
             with self._lock:
@@ -441,7 +466,15 @@ class WechatRecorder:
                 started_at = int(started_at) if started_at is not None else None
             except (TypeError, ValueError):
                 started_at = None
-            return {"live_id": live_id, "started_at": started_at}
+            object_desc = raw.get("objectDesc") if isinstance(raw.get("objectDesc"), dict) else {}
+            title = str(
+                live_info.get("title")
+                or live_info.get("description")
+                or raw.get("description")
+                or object_desc.get("description")
+                or ""
+            ).strip()
+            return {"live_id": live_id, "started_at": started_at, "title": title}
         return None
 
 
@@ -1033,6 +1066,27 @@ class WechatRecorder:
             path.unlink()
         except OSError:
             pass
+
+    def _notify_live_started(self, account: str, *, anchor: str = "", title: str = "") -> None:
+        if self._live_webhook is None:
+            return
+        try:
+            self._live_webhook.on_live_started(
+                build_wechat_live_url(account),
+                platform=PLATFORM,
+                anchor_name=anchor,
+                title=title,
+            )
+        except Exception as exc:
+            self._log_warning(f"视频号开播 Webhook 触发失败 ({account}): {exc}")
+
+    def _notify_live_ended(self, account: str) -> None:
+        if self._live_webhook is None:
+            return
+        try:
+            self._live_webhook.on_live_ended(build_wechat_live_url(account))
+        except Exception as exc:
+            self._log_warning(f"视频号关播 Webhook 触发失败 ({account}): {exc}")
 
     # ------------------------------------------------------------------
     # 日志

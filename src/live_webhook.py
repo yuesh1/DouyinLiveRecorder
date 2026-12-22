@@ -78,6 +78,7 @@ _DOMAIN_SLUG_RULES = (
     ("kuaishou.com", "kuaishou"),
     ("xiaohongshu.com", "xiaohongshu"),
     ("xhslink.com", "xiaohongshu"),
+    ("channels.weixin.qq.com", "wechat"),
     ("bilibili.com", "bilibili"),
     ("huya.com", "huya"),
     ("douyu.com", "douyu"),

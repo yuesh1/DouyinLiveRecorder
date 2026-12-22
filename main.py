@@ -2454,7 +2454,11 @@ if nas_config_path:
             from src.wechat_recorder import WechatRecorder
 
             wx_recorder = WechatRecorder(
-                nas_archive, settings['wechat_url'], settings.get('wechat_poll_seconds', 60), logger=logger,
+                nas_archive,
+                settings['wechat_url'],
+                settings.get('wechat_poll_seconds', 60),
+                logger=logger,
+                live_webhook=live_webhook,
             )
         nas_archive.start()
         live_webhook.configure_state_file(nas_archive.state_dir / "live_webhook_sessions.json")

@@ -15,6 +15,8 @@ from src.live_webhook import (
     build_external_session_id,
     build_recording_url,
 )
+from src.nas_archive import NasArchive
+from src.wechat_recorder import WechatApiError, WechatRecorder, build_wechat_live_url
 
 
 class _FakeHttpResp:
@@ -348,6 +350,93 @@ class TestLiveSessionWebhook(unittest.TestCase):
         self.assertEqual(opener.requests[1]["body"]["externalSessionId"], sid1)
         self.assertEqual(opener.requests[2]["body"]["externalSessionId"], sid2)
         self.assertEqual(opener.requests[3]["body"]["externalSessionId"], sid2)
+
+    def test_wechat_recorder_emits_started_and_ended_webhooks(self):
+        opener = _RecordingOpener()
+        clock = [datetime.datetime(2026, 12, 22, 23, 15, 0)]
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = NasArchive(Path(tmp) / "archive", {})
+            mgr = LiveSessionWebhookManager(
+                url="https://webhook.example.test/api/webhooks/live-sessions",
+                secret="secret-wx",
+                state_file=Path(tmp) / "live_webhook_sessions.json",
+                opener=opener,
+                sleep_fn=lambda _: None,
+                now_fn=lambda: clock[0],
+            )
+            recorder = WechatRecorder(
+                archive,
+                "http://wx-channels:2022",
+                poll_seconds=60,
+                live_webhook=mgr,
+            )
+            try:
+                recorder.add_room("CZ011011", "讲者陈州")
+                expected_url = build_wechat_live_url("CZ011011")
+                self.assertEqual(expected_url, "https://channels.weixin.qq.com/CZ011011@finder")
+
+                # 首次发现开播 + 重复轮询仍在开播：只发送一次 started
+                with patch.object(
+                    recorder,
+                    "_fetch_live",
+                    return_value={"live_id": "live-1001", "started_at": 1766416500, "title": "视频号专场"},
+                ), patch.object(recorder, "_submit_job", return_value=None):
+                    recorder._poll_room("CZ011011@finder")
+                    recorder._poll_room("CZ011011@finder")
+
+                # 上游短暂断连抛错：不得误发 ended
+                with patch.object(recorder, "_fetch_live", side_effect=WechatApiError("session disconnected")):
+                    with self.assertRaises(WechatApiError):
+                        recorder._poll_room("CZ011011@finder")
+
+                # 确认关播：发送一次 ended，并复用同一 externalSessionId
+                with patch.object(recorder, "_fetch_live", return_value=None):
+                    recorder._poll_room("CZ011011@finder")
+                    recorder._poll_room("CZ011011@finder")
+
+                # 再次开播后手动停用房间：应主动补发 ended
+                clock[0] = datetime.datetime(2026, 12, 22, 23, 30, 0)
+                with patch.object(
+                    recorder,
+                    "_fetch_live",
+                    return_value={"live_id": "live-1002", "started_at": 1766417400, "title": ""},
+                ), patch.object(recorder, "_submit_job", return_value=None):
+                    recorder._poll_room("CZ011011@finder")
+                recorder.set_enabled("CZ011011@finder", False)
+
+                self.assertTrue(mgr.flush(timeout=3.0))
+            finally:
+                mgr.stop()
+                recorder._db.close()
+
+        self.assertEqual(len(opener.requests), 4)
+        self.assertEqual(
+            [r["body"]["event"] for r in opener.requests],
+            ["started", "ended", "started", "ended"],
+        )
+        self.assertEqual(
+            opener.requests[0]["body"],
+            {
+                "event": "started",
+                "liveUrl": "https://channels.weixin.qq.com/CZ011011@finder",
+                "title": "视频号专场",
+                "externalSessionId": "wechat-CZ011011-finder-20261222231500",
+            },
+        )
+        self.assertEqual(
+            opener.requests[1]["body"],
+            {
+                "event": "ended",
+                "liveUrl": "https://channels.weixin.qq.com/CZ011011@finder",
+                "externalSessionId": "wechat-CZ011011-finder-20261222231500",
+            },
+        )
+        # 无标题时回退为主播名，且停用房间关闭第二场
+        self.assertEqual(opener.requests[2]["body"]["title"], "讲者陈州")
+        self.assertEqual(
+            opener.requests[3]["body"]["externalSessionId"],
+            opener.requests[2]["body"]["externalSessionId"],
+        )
 
 
 if __name__ == "__main__":
