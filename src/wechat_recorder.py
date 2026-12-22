@@ -154,6 +154,7 @@ class WechatRecorder:
         alert_callback: Optional[Callable[[str, str], Any]] = None,
         alert_cooldown: float = 1800.0,
         monotonic_fn: Callable[[], float] = time.monotonic,
+        poll_schedule_getter: Optional[Callable[[], Any]] = None,
     ):
         if archive is None:
             raise ValueError("NAS 归档实例不能为空")
@@ -180,6 +181,7 @@ class WechatRecorder:
         self._alert_callback = alert_callback
         self._alert_cooldown = max(0.0, float(alert_cooldown))
         self._monotonic_fn = monotonic_fn
+        self._poll_schedule_getter = poll_schedule_getter
         self._disconnect_alert_active = False
         self._disconnect_alert_at: Optional[float] = None
         self._error_alert_at: Dict[str, float] = {}
@@ -250,6 +252,37 @@ class WechatRecorder:
             if thread is not None and thread.is_alive():
                 thread.join(timeout=10)
 
+    def _current_schedule(self) -> Any:
+        getter = self._poll_schedule_getter
+        if getter is None:
+            return None
+        try:
+            return getter()
+        except Exception:
+            return None
+
+    def _has_active_jobs(self) -> bool:
+        placeholders = ",".join("?" for _ in ACTIVE_JOB_STATUSES)
+        with self._lock:
+            row = self._db.execute(
+                f"SELECT 1 FROM wx_jobs WHERE status IN ({placeholders}) LIMIT 1",
+                ACTIVE_JOB_STATUSES,
+            ).fetchone()
+        return row is not None
+
+    def _compute_next_wait_seconds(self) -> float:
+        sched = self._current_schedule()
+        if sched is None:
+            return float(self._poll_seconds)
+        has_active = self._has_active_jobs()
+        if has_active:
+            return float(min(self._poll_seconds, max(MIN_POLL_SECONDS, sched.peak_interval)))
+        wait_sec, tier = sched.next_sleep_seconds(active=False)
+        if tier == "quiet":
+            # 每 30 秒检查一次配置热更新（若用户在面板关闭休眠可快速唤醒）
+            return float(min(max(1.0, wait_sec), 30.0))
+        return float(min(max(wait_sec, MIN_POLL_SECONDS), MAX_POLL_SECONDS))
+
     def _run(self) -> None:
         try:
             self._mcp_initialize(retry_on_failure=True)
@@ -260,7 +293,7 @@ class WechatRecorder:
                 self._cycle()
             except Exception as exc:
                 self._log_error(f"视频号监控循环异常: {exc}")
-            self._stop_event.wait(self._poll_seconds)
+            self._stop_event.wait(self._compute_next_wait_seconds())
 
     def _run_imports(self) -> None:
         while not self._stop_event.is_set():
@@ -390,13 +423,17 @@ class WechatRecorder:
                 self._log_error(f"推进视频号任务失败 {job.get('live_id')}: {exc}")
                 self._retry_job(job, _clean_error(exc))
 
-        # 2. 再轮询各房间直播状态（跳过已暂停的房间）。
+        # 2. 再轮询各房间直播状态（跳过已暂停房间；休眠时段跳过无活跃任务的房间）。
+        sched = self._current_schedule()
+        in_quiet = bool(sched is not None and sched.is_quiet())
         for room in rooms:
             if self._stop_event.is_set():
                 return
             if not room["enabled"]:
                 continue
             account = room["account"]
+            if in_quiet and self._latest_active_job(account) is None:
+                continue
             try:
                 self._poll_room(account)
                 self._notify_service_recovered()

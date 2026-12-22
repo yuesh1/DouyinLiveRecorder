@@ -308,6 +308,12 @@ function renderBasicSettings(settings) {
     currentFolderByTime = Boolean(settings.folder_by_time);
     if (basicSettingsDirty) return;
     document.getElementById('bs-delay').value = settings.delay_seconds ?? 600;
+    const peakDelayEl = document.getElementById('bs-peak-delay');
+    if (peakDelayEl) peakDelayEl.value = settings.peak_delay_seconds ?? settings.delay_seconds ?? 120;
+    const peakHoursEl = document.getElementById('bs-peak-hours');
+    if (peakHoursEl) peakHoursEl.value = settings.peak_hours || '';
+    const quietHoursEl = document.getElementById('bs-quiet-hours');
+    if (quietHoursEl) quietHoursEl.value = settings.quiet_hours || '';
     document.getElementById('bs-quality').value = settings.default_quality || '原画';
     document.getElementById('bs-format').value = settings.video_format || 'ts';
     const layoutEl = document.getElementById('bs-folder-layout');
@@ -1557,9 +1563,13 @@ async function refreshAll() {
             fetchJSON('/api/settings/basic')
         ]);
         const timeStr = new Date(status.timestamp).toLocaleTimeString();
+        const schedMode = status.poll_schedule && status.poll_schedule.mode;
+        const modeTag = schedMode === 'quiet'
+            ? '休眠中'
+            : (schedMode === 'peak' ? '高峰探测' : '运行正常');
         statusLabel.textContent = status.disk_paused
             ? `磁盘不足暂停 · ${timeStr}`
-            : `运行正常 · ${timeStr}`;
+            : `${modeTag} · ${timeStr}`;
         if (diskWarningBadge) {
             diskWarningBadge.style.display = status.disk_paused ? 'inline-flex' : 'none';
         }
@@ -2134,6 +2144,9 @@ basicSettingsForm.addEventListener('submit', async (event) => {
         }
         const payload = {
             delay_seconds: Number(document.getElementById('bs-delay').value),
+            peak_delay_seconds: Number(document.getElementById('bs-peak-delay')?.value || document.getElementById('bs-delay').value),
+            peak_hours: (document.getElementById('bs-peak-hours')?.value || '').trim(),
+            quiet_hours: (document.getElementById('bs-quiet-hours')?.value || '').trim(),
             default_quality: document.getElementById('bs-quality').value,
             video_format: document.getElementById('bs-format').value,
             folder_layout: document.getElementById('bs-folder-layout')?.value || 'ip_first',

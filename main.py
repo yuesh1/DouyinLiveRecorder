@@ -38,6 +38,7 @@ from src.dashboard_auth import DashboardAuth
 from src.lifecycle import RoomHealthTracker, RoomLifecycleController, atomic_write_lines, normalize_url
 from src.live_webhook import LiveSessionWebhookManager
 from src.nas_recording import finalize_native_recording
+from src.poll_schedule import PollSchedule
 from src.proxy import ProxyDetector
 from src.retention import execute_retention_cleanup, read_retention_policy
 from src.shutdown import ShutdownCoordinator, stop_process_gracefully
@@ -99,6 +100,39 @@ nas_restart_at: float | None = None
 shutdown_coordinator = ShutdownCoordinator()
 lifecycle = RoomLifecycleController()
 room_health = RoomHealthTracker()
+poll_schedule_lock = threading.Lock()
+poll_schedule = PollSchedule(default_interval=120, peak_interval=120)
+
+
+def get_poll_schedule() -> PollSchedule:
+    with poll_schedule_lock:
+        return poll_schedule
+
+
+def update_poll_schedule_from_config(cfg: configparser.RawConfigParser) -> PollSchedule:
+    global poll_schedule
+    raw_default = read_config_value(cfg, '录制设置', '循环时间(秒)', 120)
+    try:
+        base_delay = int(raw_default)
+    except (TypeError, ValueError):
+        base_delay = 120
+    raw_peak = read_config_value(cfg, '录制设置', '高峰轮询间隔(秒)', base_delay)
+    try:
+        peak_delay = int(raw_peak) if str(raw_peak).strip() else base_delay
+    except (TypeError, ValueError):
+        peak_delay = base_delay
+    quiet_str = str(read_config_value(cfg, '录制设置', '休眠时段(不探测)', '') or '')
+    peak_str = str(read_config_value(cfg, '录制设置', '高峰时段', '') or '')
+    new_sched = PollSchedule.from_raw(
+        default_interval=base_delay,
+        peak_interval=peak_delay,
+        quiet_hours=quiet_str,
+        peak_hours=peak_str,
+        strict=False,
+    )
+    with poll_schedule_lock:
+        poll_schedule = new_sched
+    return new_sched
 def _load_local_dotenv() -> None:
     """轻量加载项目根目录或 config/ 下的 .env（仅在环境变量未设置或为空字符串时填充）。"""
     base_dir = Path(__file__).resolve().parent
@@ -340,7 +374,14 @@ def display_info() -> None:
                 if monitoring == 0:
                     print("\r没有正在监测和录制的直播")
                 else:
-                    print(f"\r没有正在录制的直播 循环监测间隔时间：{delay_default}秒")
+                    sched_st = get_poll_schedule().status()
+                    if sched_st["mode"] == "quiet":
+                        rem_min = max(1, (int(sched_st["quiet_remaining_seconds"]) + 59) // 60)
+                        print(f"\r没有正在录制的直播 休眠时段暂停探测（剩余约 {rem_min} 分钟）")
+                    elif sched_st["mode"] == "peak":
+                        print(f"\r没有正在录制的直播 高峰快速监测间隔：{sched_st['effective_interval_seconds']}秒")
+                    else:
+                        print(f"\r没有正在录制的直播 循环监测间隔时间：{sched_st['effective_interval_seconds']}秒")
             else:
                 now_time = datetime.datetime.now()
                 print("x" * 60)
@@ -1043,6 +1084,23 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
             # print(f'\r代理地址:{proxy_address}')
             # print(f'\r全局代理:{global_proxy}')
             while True:
+                # 休眠时段（例如 00:30-09:00）：离线等待的房间暂不发探测请求；活跃场次与手动「立即检测」不受限。
+                if not start_pushed and live_webhook.get_active_session_id(record_url) is None:
+                    while get_poll_schedule().is_quiet():
+                        if (
+                            lifecycle.should_stop_url(record_url)
+                            or record_url in url_comments
+                            or exit_recording
+                        ):
+                            clear_record_info(f'序号{count_variable} {anchor_name or record_url}', record_url)
+                            return
+                        if lifecycle.consume_check_now(record_url):
+                            print(f"\n[{anchor_name or record_url}]休眠期间收到立即检测请求，执行单次探测")
+                            break
+                        if shutdown_coordinator.wait_stop(1):
+                            clear_record_info(f'序号{count_variable} {anchor_name or record_url}', record_url)
+                            return
+
                 latest_meta = get_room_metadata(record_url)
                 if latest_meta is not None:
                     record_quality_zh = latest_meta.get('quality') or record_quality_zh
@@ -2256,23 +2314,26 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                     fast_stall_reconnect = record_url in stall_reconnect_urls
                     stall_reconnect_urls.discard(record_url)
 
-                num = random.randint(-5, 5) + delay_default
-                if num < 0:
-                    num = 0
+                sched_now = get_poll_schedule()
+                is_active_session = bool(start_pushed or record_finished or live_webhook.get_active_session_id(record_url))
+                base_sleep, sleep_tier = sched_now.next_sleep_seconds(active=is_active_session)
+                num = max(0, int(round(base_sleep)) + (0 if sleep_tier == "quiet" else random.randint(-5, 5)))
                 x = num
 
-                if error_count > 20:
+                if error_count > 20 and sleep_tier != "quiet":
                     x = x + 60
                     color_obj.print_colored("\r瞬时错误太多,延迟加60秒", color_obj.YELLOW)
 
                 if fast_stall_reconnect:
                     x = 5
+                    sleep_tier = "fast"
                 # 这里是.如果录制结束后,循环时间会暂时变成30s后检测一遍. 这样一定程度上防止主播卡顿造成少录
                 # 当30秒过后检测一遍后. 会回归正常设置的循环秒数
                 elif record_finished:
                     count_time_end = time.time() - count_time
                     if count_time_end < 60:
                         x = 30
+                        sleep_tier = "recheck"
                     record_finished = False
 
                 else:
@@ -2290,6 +2351,9 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                         return
                     if lifecycle.consume_check_now(record_url):
                         print(f"\n[{anchor_name or record_url}]收到立即检测请求，立即重新检测")
+                        break
+                    # 休眠等待中若配置热更新关闭了休眠时段，立即唤醒
+                    if sleep_tier == "quiet" and not get_poll_schedule().is_quiet():
                         break
                     x = x - 1
                     if loop_time:
@@ -2471,6 +2535,13 @@ if nas_config_path:
             upload_enabled=not external_sync,
             layout=settings.get('layout', 'platform_first'),
         )
+        if os.path.isfile(config_file):
+            try:
+                _init_cfg = configparser.RawConfigParser()
+                _init_cfg.read(config_file, encoding=text_encoding)
+                update_poll_schedule_from_config(_init_cfg)
+            except Exception:
+                pass
         if settings.get('wechat_url'):
             from src.wechat_recorder import WechatRecorder
 
@@ -2481,6 +2552,7 @@ if nas_config_path:
                 logger=logger,
                 live_webhook=live_webhook,
                 alert_callback=send_system_alert,
+                poll_schedule_getter=get_poll_schedule,
             )
         nas_archive.start()
         live_webhook.configure_state_file(nas_archive.state_dir / "live_webhook_sessions.json")
@@ -2558,6 +2630,7 @@ while True:
     max_request = int(read_config_value(config, '录制设置', '同一时间访问网络的线程数', 3))
     semaphore = threading.Semaphore(max_request)
     delay_default = int(read_config_value(config, '录制设置', '循环时间(秒)', 120))
+    update_poll_schedule_from_config(config)
     local_delay_default = int(read_config_value(config, '录制设置', '排队读取网址时间(秒)', 0))
     loop_time = options.get(read_config_value(config, '录制设置', '是否显示循环秒数', "否"), False)
     show_url = options.get(read_config_value(config, '录制设置', '是否显示直播源地址', "否"), False)
@@ -2704,6 +2777,7 @@ while True:
                 on_urls_stopped=on_dashboard_urls_stopped,
                 on_urls_resumed=on_dashboard_urls_resumed,
                 live_webhook=live_webhook,
+                poll_schedule_getter=lambda: get_poll_schedule().status(),
             )
             dashboard_server = DashboardServer(dashboard_state, web_console_host, web_console_port, static_dir)
             dashboard_server.start()

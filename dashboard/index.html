@@ -311,8 +311,20 @@
                     <form id="basic-settings-form">
                         <div class="settings-grid">
                             <div class="field">
-                                <label for="bs-delay">循环检测间隔（秒）</label>
+                                <label for="bs-delay">常规/低谷检测间隔（秒）</label>
                                 <input id="bs-delay" type="number" min="10" max="86400" step="1" required>
+                            </div>
+                            <div class="field">
+                                <label for="bs-peak-delay">高峰轮询间隔（秒）</label>
+                                <input id="bs-peak-delay" type="number" min="10" max="86400" step="1" required>
+                            </div>
+                            <div class="field">
+                                <label for="bs-peak-hours">高峰时段（逗号分隔）</label>
+                                <input id="bs-peak-hours" type="text" placeholder="如 12:45-15:45,19:45-23:45（留空不启用）">
+                            </div>
+                            <div class="field">
+                                <label for="bs-quiet-hours">休眠时段（不探测）</label>
+                                <input id="bs-quiet-hours" type="text" placeholder="如 00:30-09:00（留空全天探测）">
                             </div>
                             <div class="field">
                                 <label for="bs-quality">默认录制画质</label>

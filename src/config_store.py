@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .lifecycle import atomic_write_lines
+from .poll_schedule import normalize_time_windows
 from .storage_layout import (
     FOLDER_LAYOUT_CHOICES,
     LAYOUT_IP_FIRST,
@@ -202,6 +203,12 @@ def read_basic_settings(
 
     return {
         "delay_seconds": as_int(get_opt("录制设置", "循环时间(秒)", "600"), 600),
+        "quiet_hours": get_opt("录制设置", "休眠时段(不探测)", ""),
+        "peak_hours": get_opt("录制设置", "高峰时段", ""),
+        "peak_delay_seconds": as_int(
+            get_opt("录制设置", "高峰轮询间隔(秒)", get_opt("录制设置", "循环时间(秒)", "120")),
+            120,
+        ),
         "default_quality": quality,
         "video_format": fmt,
         "folder_layout": normalize_folder_layout(get_opt("录制设置", "保存目录结构(ip优先/平台优先)", "ip优先")),
@@ -260,6 +267,14 @@ def update_basic_settings(
 
     if "delay_seconds" in payload:
         rec_updates["循环时间(秒)"] = str(parse_int_range("循环时间(秒)", payload["delay_seconds"], 10, 86400))
+    if "quiet_hours" in payload:
+        rec_updates["休眠时段(不探测)"] = normalize_time_windows(str(payload["quiet_hours"] or ""))
+    if "peak_hours" in payload:
+        rec_updates["高峰时段"] = normalize_time_windows(str(payload["peak_hours"] or ""))
+    if "peak_delay_seconds" in payload:
+        rec_updates["高峰轮询间隔(秒)"] = str(
+            parse_int_range("高峰轮询间隔(秒)", payload["peak_delay_seconds"], 10, 86400)
+        )
     if "default_quality" in payload:
         q = str(payload["default_quality"] or "").strip()
         if q not in QUALITY_CHOICES:

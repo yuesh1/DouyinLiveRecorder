@@ -110,6 +110,7 @@ class DashboardState:
     on_urls_stopped: Callable[[List[str]], None] | None = None
     on_urls_resumed: Callable[[List[str]], None] | None = None
     live_webhook: Any | None = None
+    poll_schedule_getter: Callable[[], Dict[str, Any]] | None = None
     config_file_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def get_qr_login(self) -> QRLoginManager:
@@ -1080,6 +1081,8 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
             }
             if self.state.live_webhook is not None:
                 status_payload["live_webhook"] = self.state.live_webhook.status()
+            if self.state.poll_schedule_getter is not None:
+                status_payload["poll_schedule"] = self.state.poll_schedule_getter()
             return self._json_response(status_payload)
         if parsed.path == "/api/recordings":
             return self._json_response({"recordings": self.state.list_recordings()})
