@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src.config_store import sanitize_log_line
+from src.lifecycle import RoomHealthTracker
 from src.live_webhook import (
     LiveSessionWebhookManager,
     build_external_session_id,
@@ -437,6 +438,93 @@ class TestLiveSessionWebhook(unittest.TestCase):
             opener.requests[3]["body"]["externalSessionId"],
             opener.requests[2]["body"]["externalSessionId"],
         )
+
+    def test_network_and_service_alerts_trigger_with_cooldown_and_recovery(self):
+        # 1. RoomHealthTracker: 连续 3 次网络报错告警，冷却期内不重复，恢复后通知
+        room_alerts = []
+        mono = [100.0]
+        tracker = RoomHealthTracker(
+            error_alert_threshold=3,
+            alert_cooldown=1800.0,
+            alert_callback=lambda t, c: room_alerts.append((t, c)),
+            monotonic_fn=lambda: mono[0],
+        )
+        url = "https://live.douyin.com/011011CZ"
+        tracker.record_check(url, state="error", platform="抖音直播", error="timeout", anchor="讲者陈州")
+        tracker.record_check(url, state="error", platform="抖音直播", error="timeout", anchor="讲者陈州")
+        self.assertEqual(len(room_alerts), 0)
+        tracker.record_check(url, state="error", platform="抖音直播", error="DNS failure", anchor="讲者陈州")
+        self.assertEqual(len(room_alerts), 1)
+        self.assertIn("讲者陈州", room_alerts[0][0])
+        self.assertIn("DNS failure", room_alerts[0][1])
+        # 冷却期内再次报错不刷屏
+        mono[0] += 60.0
+        tracker.record_check(url, state="error", platform="抖音直播", error="DNS failure", anchor="讲者陈州")
+        self.assertEqual(len(room_alerts), 1)
+        # 恢复正常后发送恢复通知
+        tracker.record_check(url, state="offline", platform="抖音直播", anchor="讲者陈州")
+        self.assertEqual(len(room_alerts), 2)
+        self.assertIn("已恢复", room_alerts[1][0])
+
+        # 2. LiveSessionWebhookManager: 推送最终失败告警（不泄密钥），后续成功发恢复通知
+        wh_alerts = []
+        wh_mono = [200.0]
+        secret = "WebhookAlertSecret9988"
+        opener = _RecordingOpener(
+            responses=[
+                OSError(f"network down {secret}"),
+                OSError(f"network down {secret}"),
+                _FakeHttpResp(200, {"ok": True}),
+            ]
+        )
+        mgr = LiveSessionWebhookManager(
+            url="https://webhook.example.test/api/webhooks/live-sessions",
+            secret=secret,
+            max_retries=2,
+            opener=opener,
+            sleep_fn=lambda _: None,
+            alert_callback=lambda t, c: wh_alerts.append((t, c)),
+            alert_cooldown=900.0,
+            monotonic_fn=lambda: wh_mono[0],
+        )
+        try:
+            mgr.on_live_started("https://live.douyin.com/011011CZ", platform="抖音直播", title="T")
+            mgr.on_live_ended("https://live.douyin.com/011011CZ")
+            self.assertTrue(mgr.flush(timeout=3.0))
+        finally:
+            mgr.stop()
+        self.assertEqual(len(wh_alerts), 2)
+        self.assertIn("Webhook 推送异常", wh_alerts[0][0])
+        self.assertNotIn(secret, wh_alerts[0][1])
+        self.assertIn("Webhook 推送已恢复", wh_alerts[1][0])
+
+        # 3. WechatRecorder: 多房间同时断连只聚合发 1 条告警，恢复后发恢复通知
+        wx_alerts = []
+        wx_mono = [300.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = NasArchive(Path(tmp) / "archive", {})
+            recorder = WechatRecorder(
+                archive,
+                "http://wx-channels:2022",
+                poll_seconds=60,
+                alert_callback=lambda t, c: wx_alerts.append((t, c)),
+                alert_cooldown=1800.0,
+                monotonic_fn=lambda: wx_mono[0],
+            )
+            try:
+                recorder.add_room("acc1", "主播一")
+                recorder.add_room("acc2", "主播二")
+                with patch.object(recorder, "_fetch_live", side_effect=WechatApiError("socket disconnected")):
+                    recorder._cycle()
+                self.assertEqual(len(wx_alerts), 1)
+                self.assertIn("微信视频号连接异常", wx_alerts[0][0])
+                # 恢复轮询后触发恢复通知
+                with patch.object(recorder, "_fetch_live", return_value=None):
+                    recorder._cycle()
+                self.assertEqual(len(wx_alerts), 2)
+                self.assertIn("微信视频号连接已恢复", wx_alerts[1][0])
+            finally:
+                recorder._db.close()
 
 
 if __name__ == "__main__":

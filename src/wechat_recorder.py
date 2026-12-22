@@ -22,7 +22,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 from urllib.parse import urljoin, urlsplit
 
 import requests
@@ -151,6 +151,9 @@ class WechatRecorder:
         *,
         logger=None,
         live_webhook=None,
+        alert_callback: Optional[Callable[[str, str], Any]] = None,
+        alert_cooldown: float = 1800.0,
+        monotonic_fn: Callable[[], float] = time.monotonic,
     ):
         if archive is None:
             raise ValueError("NAS 归档实例不能为空")
@@ -174,6 +177,12 @@ class WechatRecorder:
         self._poll_seconds = min(max(self._poll_seconds, MIN_POLL_SECONDS), MAX_POLL_SECONDS)
         self._logger = logger
         self._live_webhook = live_webhook
+        self._alert_callback = alert_callback
+        self._alert_cooldown = max(0.0, float(alert_cooldown))
+        self._monotonic_fn = monotonic_fn
+        self._disconnect_alert_active = False
+        self._disconnect_alert_at: Optional[float] = None
+        self._error_alert_at: Dict[str, float] = {}
 
         self._root = Path(archive.root)
         self._work_dir = Path(archive.work_dir)
@@ -390,11 +399,21 @@ class WechatRecorder:
             account = room["account"]
             try:
                 self._poll_room(account)
+                self._notify_service_recovered()
             except WechatApiError as exc:
-                self._set_room(account, ROOM_DISCONNECTED, _clean_error(exc))
+                err_text = _clean_error(exc)
+                self._set_room(account, ROOM_DISCONNECTED, err_text)
+                self._notify_service_disconnected(err_text)
             except Exception as exc:
+                err_text = _clean_error(exc)
                 self._log_error(f"轮询视频号房间失败 {account}: {exc}")
-                self._set_room(account, ROOM_ERROR, _clean_error(exc))
+                self._set_room(account, ROOM_ERROR, err_text)
+                anchor = self._room_anchor(account) or account
+                self._notify_scoped_error(
+                    f"poll:{account}",
+                    f"视频号轮询异常: {anchor}",
+                    f"视频号房间 {anchor}（{account}）轮询出现异常：{err_text}",
+                )
 
     def _poll_room(self, account: str) -> None:
         live = self._fetch_live(account)
@@ -980,7 +999,17 @@ class WechatRecorder:
             page += 1
 
     def _fail_job(self, job_id: int, message: str) -> None:
-        self._update_job(job_id, status=JOB_FAILED, error=message[:_MAX_ERROR_TEXT])
+        clean_msg = message[:_MAX_ERROR_TEXT]
+        self._update_job(job_id, status=JOB_FAILED, error=clean_msg)
+        job = self._job_by_id(job_id)
+        if job is not None:
+            anchor = str(job.get("anchor") or job.get("account") or job_id)
+            live_id = str(job.get("live_id") or "")
+            self._notify_scoped_error(
+                f"job:{job_id}",
+                f"视频号录播任务失败: {anchor}",
+                f"视频号 {anchor}（live_id={live_id}）录播/导入任务失败：{clean_msg}",
+            )
 
     def _abandon_job(self, job_id: int, message: str) -> None:
         self._update_job(job_id, status=JOB_ABANDONED, error=message[:_MAX_ERROR_TEXT])
@@ -1066,6 +1095,61 @@ class WechatRecorder:
             path.unlink()
         except OSError:
             pass
+
+    def set_alert_callback(self, callback: Optional[Callable[[str, str], Any]]) -> None:
+        with self._lock:
+            self._alert_callback = callback
+
+    def _emit_alert(self, title: str, content: str) -> None:
+        with self._lock:
+            cb = self._alert_callback
+        if cb is None:
+            return
+        try:
+            cb(title, content)
+        except Exception as exc:
+            self._log_warning(f"视频号告警回调执行失败: {exc}")
+
+    def _notify_service_disconnected(self, reason: str) -> None:
+        should_alert = False
+        with self._lock:
+            now_mono = self._monotonic_fn()
+            self._disconnect_alert_active = True
+            if self._disconnect_alert_at is None or (now_mono - self._disconnect_alert_at) >= self._alert_cooldown:
+                self._disconnect_alert_at = now_mono
+                should_alert = True
+        if should_alert:
+            self._emit_alert(
+                "微信视频号连接异常",
+                (
+                    f"视频号监控检测到微信会话断开或下载器网络异常：{reason}\n"
+                    f"请检查远程桌面中的微信登录状态与视频号页面是否保持打开。"
+                ),
+            )
+
+    def _notify_service_recovered(self) -> None:
+        recovered = False
+        with self._lock:
+            if self._disconnect_alert_active:
+                self._disconnect_alert_active = False
+                self._disconnect_alert_at = None
+                recovered = True
+        if recovered:
+            self._emit_alert(
+                "微信视频号连接已恢复",
+                "视频号下载器与微信会话已恢复正常轮询。",
+            )
+
+    def _notify_scoped_error(self, key: str, title: str, content: str) -> None:
+        should_alert = False
+        with self._lock:
+            now_mono = self._monotonic_fn()
+            last_sent = self._error_alert_at.get(key)
+            if last_sent is None or (now_mono - last_sent) >= self._alert_cooldown:
+                self._error_alert_at[key] = now_mono
+                should_alert = True
+        if should_alert:
+            self._emit_alert(title, content)
 
     def _notify_live_started(self, account: str, *, anchor: str = "", title: str = "") -> None:
         if self._live_webhook is None:

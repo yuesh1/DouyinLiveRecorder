@@ -20,3 +20,4 @@
 - **独立于人工推送开关**：不依赖 `直播状态推送渠道` 与 `关播推送开启(是/否)`，只要配置了 `LIVE_WEBHOOK_URL` 即成对推送 `started` 与 `ended`。
 - **`recordingUrl` 按需附带**：默认 WebDAV 归档到内网 NAS 时不输出内网地址，直接省略 `recordingUrl` 字段；仅在显式配置公网 `LIVE_WEBHOOK_RECORDING_BASE_URL` 后按录屏相对路径拼接并发送。
 - **停机不误发 `ended`**：容器重启/优雅停机仅排空投递队列并保留持久化场次；重启后若主播仍在播则无缝续接同 `externalSessionId` 且不重发 `started`，若已下播则在首次离线探测时补发 `ended`。
+- **异常与网络故障告警统一路由至 Server酱**：`LiveSessionWebhookManager` 推送重试耗尽失败、`WechatRecorder` 会话断连/网络不可达/录播任务失败、`RoomHealthTracker` 连续 3 次探测或网络错误均通过 `send_system_alert` 推送至 Server酱（内置冷却防刷屏并在恢复时发送恢复通知）。

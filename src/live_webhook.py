@@ -287,6 +287,9 @@ class LiveSessionWebhookManager:
         opener: Any = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         now_fn: Callable[[], datetime.datetime] = datetime.datetime.now,
+        alert_callback: Optional[Callable[[str, str], Any]] = None,
+        alert_cooldown: float = 900.0,
+        monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.url = (url or "").strip()
         self.secret = (secret or "").strip()
@@ -298,6 +301,11 @@ class LiveSessionWebhookManager:
         self._opener = opener if opener is not None else _NO_PROXY_OPENER
         self._sleep_fn = sleep_fn
         self._now_fn = now_fn
+        self._alert_callback = alert_callback
+        self._alert_cooldown = max(0.0, float(alert_cooldown))
+        self._monotonic_fn = monotonic_fn
+        self._alert_active = False
+        self._last_alert_at: Optional[float] = None
 
         self._lock = threading.Lock()
         self._sessions: Dict[str, ActiveWebhookSession] = {}
@@ -345,6 +353,21 @@ class LiveSessionWebhookManager:
         with self._lock:
             self.state_file = Path(state_file) if state_file else None
         self._load_state()
+
+    def set_alert_callback(self, callback: Optional[Callable[[str, str], Any]]) -> None:
+        with self._lock:
+            self._alert_callback = callback
+
+    def _emit_alert(self, title: str, content: str) -> None:
+        with self._lock:
+            cb = self._alert_callback
+        if cb is None:
+            return
+        try:
+            cb(title, content)
+        except Exception as exc:
+            if self._logger is not None:
+                self._logger.warning(f"LiveWebhook 告警回调执行失败: {exc}")
 
     def _target_host(self) -> str:
         if not self.url:
@@ -635,6 +658,7 @@ class LiveSessionWebhookManager:
                     resp_text = resp.read().decode("utf-8", errors="replace").strip()
 
                 if 200 <= int(status_code) < 300:
+                    recovered = False
                     with self._lock:
                         self._delivered_count += 1
                         self._last_error = ""
@@ -645,10 +669,23 @@ class LiveSessionWebhookManager:
                             "status": int(status_code),
                             "at": self._now_fn().isoformat(timespec="seconds"),
                         }
+                        if self._alert_active:
+                            self._alert_active = False
+                            self._last_alert_at = None
+                            recovered = True
                     if self._logger is not None:
                         self._logger.info(
                             f"LiveWebhook 推送成功: event={event_name} session={session_id} "
                             f"liveUrl={live_url} status={status_code}"
+                        )
+                    if recovered:
+                        self._emit_alert(
+                            "Webhook 推送已恢复",
+                            (
+                                f"远端接口已恢复正常投递：{self._target_host()}\n"
+                                f"事件：{event_name} / {live_url}\n"
+                                f"HTTP 状态：{status_code}"
+                            ),
                         )
                     return True
 
@@ -686,12 +723,28 @@ class LiveSessionWebhookManager:
         if self.secret and self.secret in last_err:
             last_err = last_err.replace(self.secret, "***")
 
+        should_alert = False
         with self._lock:
             self._failed_count += 1
             self._last_error = last_err
+            self._alert_active = True
+            now_mono = self._monotonic_fn()
+            if self._last_alert_at is None or (now_mono - self._last_alert_at) >= self._alert_cooldown:
+                self._last_alert_at = now_mono
+                should_alert = True
         if self._logger is not None:
             self._logger.error(
                 f"LiveWebhook 推送最终失败: event={event_name} session={session_id} "
                 f"liveUrl={live_url} target={self._target_host()} err={last_err}"
+            )
+        if should_alert:
+            self._emit_alert(
+                "Webhook 推送异常",
+                (
+                    f"远端接口重试 {self.max_retries} 次后仍推送失败。\n"
+                    f"目标：{self._target_host()}\n"
+                    f"事件：{event_name} / {live_url}\n"
+                    f"错误：{last_err}"
+                ),
             )
         return False

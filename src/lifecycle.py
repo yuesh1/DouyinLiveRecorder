@@ -7,7 +7,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
 
 def normalize_url(url: str) -> str:
@@ -160,12 +160,29 @@ class RoomLifecycleController:
 
 
 class RoomHealthTracker:
-    """线程安全地追踪每个直播间的最近检测时间、在线/离线/异常状态与连续失败次数。"""
+    """线程安全地追踪每个直播间的最近检测时间、在线/离线/异常状态与连续失败次数，支持异常告警。"""
 
-    def __init__(self, max_error_len: int = 160) -> None:
+    def __init__(
+        self,
+        max_error_len: int = 160,
+        *,
+        error_alert_threshold: int = 3,
+        alert_cooldown: float = 1800.0,
+        alert_callback: Optional[Callable[[str, str], Any]] = None,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._lock = threading.Lock()
         self._records: Dict[str, Dict[str, Any]] = {}
         self._max_error_len = max_error_len
+        self._error_alert_threshold = max(1, int(error_alert_threshold))
+        self._alert_cooldown = max(0.0, float(alert_cooldown))
+        self._alert_callback = alert_callback
+        self._monotonic_fn = monotonic_fn
+        self._alerted_at: Dict[str, float] = {}
+
+    def set_alert_callback(self, callback: Optional[Callable[[str, str], Any]]) -> None:
+        with self._lock:
+            self._alert_callback = callback
 
     def record_check(
         self,
@@ -175,14 +192,21 @@ class RoomHealthTracker:
         platform: str = "",
         title: str = "",
         error: str = "",
+        anchor: str = "",
     ) -> None:
         norm = normalize_url(url)
         if not norm:
             return
         now_iso = datetime.datetime.now().isoformat(timespec="seconds")
         clean_err = (error or "").replace("\r", " ").replace("\n", " ").strip()[: self._max_error_len]
+        clean_anchor = (anchor or "").strip()
+        alert_to_send: Optional[tuple[str, str]] = None
+        cb: Optional[Callable[[str, str], Any]] = None
         with self._lock:
             prev = self._records.get(norm, {})
+            resolved_platform = platform or prev.get("platform", "")
+            resolved_anchor = clean_anchor or prev.get("anchor", "")
+            label = resolved_anchor or norm
             if state == "error":
                 consecutive_errors = int(prev.get("consecutive_errors", 0)) + 1
                 last_error = clean_err or prev.get("last_error", "检测失败")
@@ -192,12 +216,44 @@ class RoomHealthTracker:
 
             self._records[norm] = {
                 "state": state,
-                "platform": platform or prev.get("platform", ""),
+                "platform": resolved_platform,
+                "anchor": resolved_anchor,
                 "title": title or (prev.get("title", "") if state == "live" else ""),
                 "last_checked_at": now_iso,
                 "consecutive_errors": consecutive_errors,
                 "last_error": last_error,
             }
+
+            cb = self._alert_callback
+            if cb is not None:
+                now_mono = self._monotonic_fn()
+                if state == "error" and consecutive_errors >= self._error_alert_threshold:
+                    last_sent = self._alerted_at.get(norm)
+                    if last_sent is None or (now_mono - last_sent) >= self._alert_cooldown:
+                        self._alerted_at[norm] = now_mono
+                        plat_prefix = f"[{resolved_platform}] " if resolved_platform else ""
+                        alert_to_send = (
+                            f"网络/探测异常: {label}",
+                            (
+                                f"{plat_prefix}{label} 连续 {consecutive_errors} 次检测失败。\n"
+                                f"地址：{norm}\n"
+                                f"最近错误：{last_error}\n"
+                                f"时间：{now_iso}"
+                            ),
+                        )
+                elif state != "error" and norm in self._alerted_at:
+                    self._alerted_at.pop(norm, None)
+                    plat_prefix = f"[{resolved_platform}] " if resolved_platform else ""
+                    alert_to_send = (
+                        f"网络/探测已恢复: {label}",
+                        f"{plat_prefix}{label} 已恢复正常检测（当前状态：{state}）。\n时间：{now_iso}",
+                    )
+
+        if alert_to_send is not None and cb is not None:
+            try:
+                cb(alert_to_send[0], alert_to_send[1])
+            except Exception:
+                pass
 
     def clear(self, urls: Iterable[str]) -> None:
         with self._lock:
@@ -205,6 +261,7 @@ class RoomHealthTracker:
                 norm = normalize_url(url)
                 if norm:
                     self._records.pop(norm, None)
+                    self._alerted_at.pop(norm, None)
 
     def get(self, url: str) -> Optional[Dict[str, Any]]:
         norm = normalize_url(url)

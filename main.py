@@ -233,12 +233,13 @@ def has_recording_tasks() -> bool:
 
 
 def send_system_alert(title: str, content: str) -> None:
-    """Route system guardrail alerts (disk/cookie) through configured push channels."""
+    """Route system guardrail/network alerts (disk/cookie/room/webhook/wechat) through configured push channels."""
     if not globals().get('live_status_push'):
         return
     threading.Thread(
         target=push_message,
         args=(title, "", content),
+        kwargs={"is_alert": True},
         daemon=True,
     ).start()
 
@@ -556,14 +557,19 @@ def adjust_max_request() -> None:
         error_count = 0
 
 
-def build_server_chan_title(record_name: str, content: str, default_title: str) -> str:
-    status = ''
-    text = content or ''
-    if '结束' in text:
-        status = '下播'
-    elif '正在直播' in text or '开播' in text:
-        status = '开播'
-    title = f"{record_name} {status}".strip() or default_title
+def build_server_chan_title(
+    record_name: str, content: str, default_title: str, *, is_alert: bool = False
+) -> str:
+    if is_alert:
+        title = (record_name or default_title or "系统告警").strip()
+    else:
+        status = ''
+        text = content or ''
+        if '结束' in text:
+            status = '下播'
+        elif '正在直播' in text or '开播' in text:
+            status = '开播'
+        title = f"{record_name} {status}".strip() or default_title
     max_len = 32
     return title if len(title) <= max_len else title[:max_len - 1] + '…'
 
@@ -574,13 +580,15 @@ def _channel_enabled(platform: str, configured_upper: str) -> bool:
     return platform in configured_upper
 
 
-def push_message(record_name: str, live_url: str, content: str) -> None:
+def push_message(record_name: str, live_url: str, content: str, *, is_alert: bool = False) -> None:
     msg_title_template = push_message_title.strip() or "直播间状态更新通知"
-    if '[直播间名称]' in msg_title_template:
+    if is_alert:
+        msg_title = record_name.strip() or "系统异常告警"
+    elif '[直播间名称]' in msg_title_template:
         msg_title = msg_title_template.replace('[直播间名称]', record_name)
     else:
         msg_title = f"{msg_title_template} - {record_name}"
-    server_title = build_server_chan_title(record_name, content, msg_title)
+    server_title = build_server_chan_title(record_name, content, msg_title, is_alert=is_alert)
     push_functions = {
         '微信': lambda: xizhi(xizhi_api_url, msg_title, content),
         '钉钉': lambda: dingtalk(dingtalk_api_url, content, dingtalk_phone_num, dingtalk_is_atall),
@@ -1598,7 +1606,13 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                         proxy_provider.report_failure(platform, proxy_address, reason="未获取到直播间信息")
                         if not strip_probe_cookie:
                             cookie_monitor.record_outcome(platform, failed=True, error_hint="未获取到直播间信息")
-                        room_health.record_check(record_url, state="error", platform=platform, error="未获取到直播间信息")
+                        room_health.record_check(
+                            record_url,
+                            state="error",
+                            platform=platform,
+                            error="未获取到直播间信息",
+                            anchor=anchor_name or initial_anchor,
+                        )
                         with max_request_lock:
                             error_count += 1
                             error_window.append(1)
@@ -1612,6 +1626,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                             state="live" if port_info.get("is_live") else "offline",
                             platform=platform,
                             title=str(port_info.get("title") or ""),
+                            anchor=anchor_name or initial_anchor,
                         )
                         anchor_name = clean_name(anchor_name)
                         record_name = f'序号{count_variable} {anchor_name}'
@@ -2217,7 +2232,13 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                     logger.error(f"错误信息: {e} 发生错误的行数: {e.__traceback__.tb_lineno}")
                     if not strip_probe_cookie:
                         cookie_monitor.record_outcome(platform, failed=True, error_hint=str(e))
-                    room_health.record_check(record_url, state="error", platform=platform, error=str(e))
+                    room_health.record_check(
+                        record_url,
+                        state="error",
+                        platform=platform,
+                        error=str(e),
+                        anchor=anchor_name or initial_anchor,
+                    )
                     with max_request_lock:
                         error_count += 1
                         error_window.append(1)
@@ -2459,6 +2480,7 @@ if nas_config_path:
                 settings.get('wechat_poll_seconds', 60),
                 logger=logger,
                 live_webhook=live_webhook,
+                alert_callback=send_system_alert,
             )
         nas_archive.start()
         live_webhook.configure_state_file(nas_archive.state_dir / "live_webhook_sessions.json")
@@ -2470,6 +2492,10 @@ if nas_config_path:
 
 disk_guard.set_alert_callback(send_system_alert)
 cookie_monitor.set_alert_callback(send_system_alert)
+room_health.set_alert_callback(send_system_alert)
+live_webhook.set_alert_callback(send_system_alert)
+if wx_recorder is not None:
+    wx_recorder.set_alert_callback(send_system_alert)
 
 while True:
     if shutdown_coordinator.is_shutting_down:
